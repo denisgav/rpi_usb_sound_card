@@ -18,8 +18,6 @@ Capture audio from a microphone on your [Raspberry Pi Pico](https://www.raspberr
  * LCD
    * SSD1306
  * Buttons
- * LEDs
-   * WS2812
  * Resistors 
 
 ## Examples

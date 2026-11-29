@@ -2,6 +2,7 @@
 #define RING_BUF__H
 
 #include <stdio.h>
+#include <stdint.h>
 #include <stdbool.h>
 
 #define RING_BUF_ITEM_TYPE uint32_t

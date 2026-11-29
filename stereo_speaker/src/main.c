@@ -37,10 +37,6 @@
 
 #include "ssd1306/ssd1306.h"
 
-#ifdef WS2812_EN
-#include "ws2812/ws2812.h"
-#endif //WS2812_EN
-
 // Pointer to I2S handler
 machine_i2s_obj_t* speaker_i2s0 = NULL;
 
@@ -92,15 +88,12 @@ void display_ssd1306_info();
 int main(void)
 {
   speaker_settings.sample_rate  = I2S_SPK_RATE_DEF;
-  speaker_settings.resolution = CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX;
+  speaker_settings.resolution = CFG_TUD_AUDIO_FUNC_1_RESOLUTION_RX; //CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX;
   speaker_settings.blink_interval_ms = BLINK_NOT_MOUNTED;
   speaker_settings.status_updated = false;
 
   setup_ssd1306();
-  #ifdef WS2812_EN
-  ws2812_init();
-  #endif //WS2812_EN
-
+  
   usb_speaker_set_mute_set_handler(usb_speaker_mute_handler);
   usb_speaker_set_volume_set_handler(usb_speaker_volume_handler);
   usb_speaker_set_current_sample_rate_set_handler(usb_speaker_current_sample_rate_handler);
@@ -129,10 +122,6 @@ int main(void)
     led_blinking_task();
 
     status_update_task();
-
-    #ifdef WS2812_EN
-    ws2812_task(speaker_settings.blink_interval_ms);
-    #endif //WS2812_EN
   }
 }
 
@@ -285,7 +274,7 @@ void led_blinking_task(void)
   static uint32_t start_ms = 0;
   static bool led_state = false;
 
-  uint32_t cur_time_ms = board_millis();
+  uint32_t cur_time_ms = tusb_time_millis_api();
 
   // Blink every interval ms
   if (cur_time_ms - start_ms < speaker_settings.blink_interval_ms) return;
@@ -301,7 +290,7 @@ void led_blinking_task(void)
 void status_update_task(void){
   static uint32_t prev_status_update__ms = 0;
 
-  uint32_t cur_time_ms = board_millis();
+  uint32_t cur_time_ms = tusb_time_millis_api();
 
   // Update status 2 times per second
   if (cur_time_ms - prev_status_update__ms < 500) 
@@ -349,8 +338,6 @@ void display_ssd1306_info(void) {
       break;
     }
   }
-
-  
 
   {
     char freq_str[20] = "Freq: ";
