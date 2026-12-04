@@ -137,6 +137,7 @@ char const *string_desc_arr[] =
   "Pico Speaker",                 // 2: Product
   NULL,                           // 3: Serials will use unique ID if possible
   "UAC2 Speaker",                 // 4: Audio Interface
+  "UAC1 Speaker",                 // 5: UAC1 Audio Interface
 };
 
 static uint16_t _desc_str[32 + 1];
