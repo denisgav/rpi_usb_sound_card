@@ -85,7 +85,7 @@ void usb_speaker_set_tud_audio_rx_done_pre_read_set_handler(usb_speaker_tud_audi
 
 void usb_speaker_task()
 {
-  tud_task(); // TinyUSB device task
+  tud_task_ext(0, false); // Nonblocking: audio FIFO must be serviced even without USB events
 }
 
 //----------------------------------------
@@ -145,7 +145,8 @@ static bool audio10_set_req_ep(tusb_control_request_t const *p_request, uint8_t 
 
         uint32_t rate = (uint32_t)pBuff[0] | ((uint32_t)pBuff[1] << 8) | ((uint32_t)pBuff[2] << 16);
         TU_VERIFY(rate == 44100 || rate == 48000);
-        if (rate == current_sample_rate) return true;
+        if (rate == current_sample_rate) 
+          return true;
         current_sample_rate = rate;
 
         if(usb_speaker_current_sample_rate_set_handler)

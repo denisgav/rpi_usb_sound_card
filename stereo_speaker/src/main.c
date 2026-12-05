@@ -31,6 +31,8 @@
 #define AUDIO_BYPASS_GAIN 0
 
 #include <pico/stdlib.h>
+#include "FreeRTOS.h"
+#include "task.h"
 
 #include "usb_speaker.h"
 
@@ -85,7 +87,10 @@ void usb_speaker_tud_audio_rx_done_pre_read_handler(uint8_t rhport, uint16_t n_b
 //---------------------------------------
 ssd1306_t disp;
 void setup_ssd1306();
-void display_ssd1306_info();
+static void display_ssd1306_info(const speaker_settings_t *snapshot);
+static void usb_audio_thread(void *arg);
+static void led_thread(void *arg);
+static void status_thread(void *arg);
 //---------------------------------------
 
 /*------------- MAIN -------------*/
@@ -108,8 +113,6 @@ int main(void)
   // Not in ISR
   // usb_speaker_set_tud_audio_rx_done_pre_read_set_handler(usb_speaker_tud_audio_rx_done_pre_read_handler);
   
-  usb_speaker_init();
-  refresh_i2s_connections();
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1); i++) {
     speaker_settings.volume[i] = DEFAULT_VOLUME;
@@ -122,15 +125,63 @@ int main(void)
       * (uint32_t)speaker_settings.volume_db[i+1];
   }
 
-  while (1) {
-    usb_speaker_task();
-
-    usb_speaker_tud_audio_rx_done_pre_read_handler(0, tud_audio_available(), 0, 0, 0);
-
-    led_blinking_task();
-
-    status_update_task();
+  // Create tasks before starting the scheduler. USB initialization runs in
+  // its owner task, after the scheduler is active (USB IRQ uses RTOS APIs).
+  if (xTaskCreate(usb_audio_thread, "usb_audio", 1024, NULL, 3, NULL) != pdPASS ||
+      xTaskCreate(led_thread, "led", 256, NULL, 2, NULL) != pdPASS ||
+      xTaskCreate(status_thread, "status", 768, NULL, 1, NULL) != pdPASS) {
+    panic("FreeRTOS task creation failed");
   }
+  vTaskStartScheduler();
+  panic("FreeRTOS scheduler returned");
+}
+
+// One owner for TinyUSB, speaker settings writes, and I2S reconfiguration.
+static void usb_audio_thread(void *arg)
+{
+  (void)arg;
+  usb_speaker_init();
+  refresh_i2s_connections();
+  for (;;) {
+    usb_speaker_task();
+    usb_speaker_tud_audio_rx_done_pre_read_handler(0, tud_audio_available(), 0, 0, 0);
+    // A bounded wait lets the lower-priority tasks run, even with no USB events.
+    vTaskDelay(1);
+  }
+}
+
+static void led_thread(void *arg)
+{
+  (void)arg;
+  bool led_state = false;
+  for (;;) {
+    board_led_write(led_state);
+    led_state = !led_state;
+    // Naturally aligned volatile 32-bit interval; one writer, one reader.
+    TickType_t delay = pdMS_TO_TICKS(speaker_settings.blink_interval_ms);
+    vTaskDelay(delay ? delay : 1);
+  }
+}
+
+static void status_thread(void *arg)
+{
+  (void)arg;
+  for (;;) {
+    status_update_task();
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+}
+
+void vApplicationStackOverflowHook(TaskHandle_t task, char *name)
+{
+  (void)task;
+  (void)name;
+  panic("FreeRTOS stack overflow");
+}
+
+void vApplicationMallocFailedHook(void)
+{
+  panic("FreeRTOS heap exhausted");
 }
 
 //-------------------------
@@ -310,45 +361,35 @@ int16_t usb_to_i2s_16b_sample_convert(int16_t sample, uint32_t volume_db)
 //--------------------------------------------------------------------+
 void led_blinking_task(void)
 {
-  static uint32_t start_ms = 0;
-  static bool led_state = false;
 
-  uint32_t cur_time_ms = tusb_time_millis_api();
-
-  // Blink every interval ms
-  if (cur_time_ms - start_ms < speaker_settings.blink_interval_ms) return;
-  start_ms += speaker_settings.blink_interval_ms;
-
-  board_led_write(led_state);
-  led_state = 1 - led_state;
 }
 
 //--------------------------------------------------------------------+
 // STATUS UPDATE TASK
 //--------------------------------------------------------------------+
-void status_update_task(void){
-  static uint32_t prev_status_update__ms = 0;
-
-  uint32_t cur_time_ms = tusb_time_millis_api();
-
-  // Update status 2 times per second
-  if (cur_time_ms - prev_status_update__ms < 500) 
-    return;
-
-  prev_status_update__ms = cur_time_ms;
-
-  if(speaker_settings.status_updated == true){
+void status_update_task(void)
+{
+  speaker_settings_t snapshot;
+  bool updated;
+  // The USB task is the sole writer and has higher priority. A short
+  // critical section on this single-core scheduler makes copy+clear atomic.
+  taskENTER_CRITICAL();
+  updated = speaker_settings.status_updated;
+  if (updated) {
+    snapshot = speaker_settings;
     speaker_settings.status_updated = false;
-    display_ssd1306_info();
   }
+  taskEXIT_CRITICAL();
+  if (updated) 
+    display_ssd1306_info(&snapshot);
 }
 
-void display_ssd1306_info(void) {
+static void display_ssd1306_info(const speaker_settings_t *snapshot) {
   char fmt_tmp_str[20] = "";
 
   ssd1306_clear(&disp);
 
-  switch (speaker_settings.blink_interval_ms) {
+  switch (snapshot->blink_interval_ms) {
     case BLINK_NOT_MOUNTED: {
       ssd1306_draw_string(&disp, 4, 0, 1, "Spk not mounted");
       break;
@@ -365,7 +406,7 @@ void display_ssd1306_info(void) {
       char spk_streaming_str[20] = "Spk stream: ";
       memset(fmt_tmp_str, 0x0, sizeof(fmt_tmp_str));
 
-      itoa(speaker_settings.resolution, fmt_tmp_str, 10);
+      itoa(snapshot->resolution, fmt_tmp_str, 10);
       strcat(spk_streaming_str, fmt_tmp_str);
       strcat(spk_streaming_str, " bit");
 
@@ -383,7 +424,7 @@ void display_ssd1306_info(void) {
 
     memset(fmt_tmp_str, 0x0, sizeof(fmt_tmp_str));
 
-    itoa((speaker_settings.sample_rate), fmt_tmp_str, 10);
+    itoa((snapshot->sample_rate), fmt_tmp_str, 10);
     strcat(freq_str, fmt_tmp_str);
     strcat(freq_str, " Hz");
 
@@ -400,17 +441,17 @@ void display_ssd1306_info(void) {
     char mute_r_str[20] = "Mute R:";
 
     memset(fmt_tmp_str, 0x0, sizeof(fmt_tmp_str));
-    itoa((speaker_settings.volume[0] >> ENC_NUM_OF_FP_BITS),
+    itoa((snapshot->volume[0] >> ENC_NUM_OF_FP_BITS),
         fmt_tmp_str, 10);
     strcat(vol_m_str, fmt_tmp_str);
 
     memset(fmt_tmp_str, 0x0, sizeof(fmt_tmp_str));
-    itoa((speaker_settings.volume[1] >> ENC_NUM_OF_FP_BITS),
+    itoa((snapshot->volume[1] >> ENC_NUM_OF_FP_BITS),
         fmt_tmp_str, 10);
     strcat(vol_l_str, fmt_tmp_str);
 
     memset(fmt_tmp_str, 0x0, sizeof(fmt_tmp_str));
-    itoa((speaker_settings.volume[2] >> ENC_NUM_OF_FP_BITS),
+    itoa((snapshot->volume[2] >> ENC_NUM_OF_FP_BITS),
         fmt_tmp_str, 10);
     strcat(vol_r_str, fmt_tmp_str);
 
@@ -418,9 +459,9 @@ void display_ssd1306_info(void) {
     ssd1306_draw_string(&disp, 4, 32, 1, vol_l_str);
     ssd1306_draw_string(&disp, 4, 40, 1, vol_r_str);
 
-    strcat(mute_m_str, (speaker_settings.mute[0] ? "T" : "F"));
-    strcat(mute_l_str, (speaker_settings.mute[1] ? "T" : "F"));
-    strcat(mute_r_str, (speaker_settings.mute[2] ? "T" : "F"));
+    strcat(mute_m_str, (snapshot->mute[0] ? "T" : "F"));
+    strcat(mute_l_str, (snapshot->mute[1] ? "T" : "F"));
+    strcat(mute_r_str, (snapshot->mute[2] ? "T" : "F"));
 
     ssd1306_draw_string(&disp, 68, 24, 1, mute_m_str);
     ssd1306_draw_string(&disp, 68, 32, 1, mute_l_str);

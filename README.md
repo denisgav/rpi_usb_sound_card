@@ -45,7 +45,7 @@ export PICO_SDK_PATH=/path/to/pico-sdk
 ```
 mkdir build
 cd build
-cmake .. -DPICO_BOARD=pico
+cmake .. -DPICO_BOARD=pico -DFREERTOS_KERNEL_PATH="$FREERTOS_KERNEL_PATH"
 make
 ```
 4. Copy example `.uf2` to Pico when in BOOT mode.

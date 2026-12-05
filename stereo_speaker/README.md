@@ -87,3 +87,35 @@ GPIO pins are configurable in API by updating defines.
 | 3   | SCL   | I2C_SSD1306_SCL | 
 | 2   | SDA   | I2C_SSD1306_SDA | 
 
+
+## FreeRTOS integration (RP2040)
+
+This target remains a subdirectory of your existing Pico SDK project. Keep
+the existing `common` libraries and parent CMake configuration. Install the
+FreeRTOS kernel separately, for example:
+
+```sh
+git clone --branch V11.1.0 --depth 1 https://github.com/FreeRTOS/FreeRTOS-Kernel.git
+export FREERTOS_KERNEL_PATH="$(pwd)/FreeRTOS-Kernel"
+```
+
+Reconfigure your existing parent build with `-DFREERTOS_KERNEL_PATH=/absolute/path/to/FreeRTOS-Kernel`
+or use the environment variable. Use a fresh build directory. The RP2040
+port supports importing after `pico_sdk_init()` with SDK >= 1.3.2.
+
+| Task | Priority | Stack words | Delay |
+|---|---:|---:|---:|
+| usb_audio | 3 | 1024 | 1 tick (1 ms nominal) |
+| led | 2 | 256 | 10 ms |
+| status | 1 | 768 | 500 ms |
+
+All tasks run on core 0 with preemption; core 1 is not started. TinyUSB uses
+its FreeRTOS OSAL and nonblocking `tud_task_ext(0, false)`. USB initialization
+is performed inside the USB task. Display snapshots are taken in a short
+critical section; OLED I2C transfers run outside it. The existing USB
+descriptors, PCM conversion, I2S buffer sizes, feedback and callbacks are
+unchanged. DMA remains interrupt-driven.
+
+Test all six audio formats and OLED refresh during playback. Check stack
+high-water marks and USB/I2S underruns on hardware; this package was not
+cross-compiled because the full parent project, SDK and toolchain are absent.
