@@ -93,8 +93,10 @@ uint8_t const desc_configuration[] =
   TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, 0x00, 100),
 
   // Interface number, string index, EP Out & EP In address, EP size
-    TUD_AUDIO_MIC_1_CH_1_FORMAT_DESCRIPTOR(/*_stridx*/ 0, /*_epin*/ 0x80 | EPNUM_AUDIO)
+    TUD_AUDIO_MIC_1_CH_1_FORMAT_DESCRIPTOR(/*_stridx*/ 4, /*_epin*/ 0x80 | EPNUM_AUDIO)
 };
+
+TU_VERIFY_STATIC(sizeof(desc_configuration) == CONFIG_TOTAL_LEN, "Incorrect descriptor length");
 
 // Invoked when received GET CONFIGURATION DESCRIPTOR
 // Application return pointer to descriptor
@@ -121,9 +123,9 @@ enum {
 char const* string_desc_arr [] = {
     (const char[]) { 0x09, 0x04 }, // 0: is supported language is English (0x0409)
     "Raspberry Pi",                     // 1: Manufacturer
-    "Pico Microphone",                  // 2: Product
+    "Pico Mono PDM",                  // 2: Product
     NULL,                          // 3: Serials will use unique ID if possible
-    "UAC2 Microphone",             // 4: Audio Interface
+    "UAC1 Microphone",             // 4: Audio Interface
 };
 
 static uint16_t _desc_str[32 + 1];

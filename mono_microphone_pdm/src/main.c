@@ -37,6 +37,7 @@
 #include <pico/stdlib.h>
 
 #include "usb_microphone.h"
+#include "main.h"
 
 #include "pdm/pdm_microphone.h"
 #include "volume_ctrl.h"
@@ -62,6 +63,7 @@ typedef int16_t usb_audio_sample;
 microphone_settings_t microphone_settings;
 
 // Audio test data, 4 channels muxed together, buffer[0] for CH0, buffer[1] for CH1, buffer[2] for CH2, buffer[3] for CH3
+volatile uint32_t usb_capture_dropped_blocks;
 usb_audio_sample usb_dummy_buffer[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX*CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE/1000];
 
 //-------------------------
@@ -73,10 +75,9 @@ void usb_microphone_current_sample_rate_handler(uint32_t current_sample_rate_in)
 void usb_microphone_current_resolution_handler(uint8_t current_resolution_in);
 void usb_microphone_current_status_set_handler(uint32_t blink_interval_ms_in);
 
-void on_usb_microphone_tx_pre_load(uint8_t rhport, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting);
-void on_usb_microphone_tx_post_load(uint8_t rhport, uint16_t n_bytes_copied, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting);
 //-------------------------
 
+void microphone_capture_task(void);
 void led_blinking_task(void);
 void status_update_task(void);
 
@@ -86,6 +87,7 @@ void refresh_pdm_connections()
   microphone_settings.samples_in_i2s_frame_max = (microphone_settings.sample_rate+999)/1000;
 
   pdm0 = create_machine_pdm(0, PDM_MIC_0_DATA, PDM_MIC_0_CLK);
+  if (!pdm0) panic("PDM0 initialization failed");
 }
 
 //---------------------------------------
@@ -114,8 +116,6 @@ int main(void)
   usb_microphone_set_current_resolution_set_handler(usb_microphone_current_resolution_handler);
   usb_microphone_set_current_status_set_handler(usb_microphone_current_status_set_handler);
 
-  usb_microphone_set_tx_pre_load_handler(on_usb_microphone_tx_pre_load);
-  usb_microphone_set_tx_post_load_handler(on_usb_microphone_tx_post_load);
 
   usb_microphone_init();
 
@@ -129,13 +129,14 @@ int main(void)
   }
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX); i++) {
-    microphone_settings.volume_mul_db[0] = microphone_settings.volume_db[0]
+    microphone_settings.volume_mul_db[i] = (uint32_t)microphone_settings.volume_db[0]
       * microphone_settings.volume_db[i+1];
   }
 
   while (1)
   {
     usb_microphone_task(); // tinyusb device task
+    microphone_capture_task();
 
     led_blinking_task();
 
@@ -169,7 +170,7 @@ void usb_microphone_mute_handler(int8_t bChannelNumber, int8_t mute_in)
   microphone_settings.volume_db[bChannelNumber] = vol_to_db_convert(microphone_settings.mute[bChannelNumber], microphone_settings.volume[bChannelNumber]);
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX); i++) {
-    microphone_settings.volume_mul_db[0] = microphone_settings.volume_db[0]
+    microphone_settings.volume_mul_db[i] = (uint32_t)microphone_settings.volume_db[0]
       * microphone_settings.volume_db[i+1];
   }
 
@@ -178,19 +179,11 @@ void usb_microphone_mute_handler(int8_t bChannelNumber, int8_t mute_in)
 
 void usb_microphone_volume_handler(int8_t bChannelNumber, int16_t volume_in)
 {
-  // If value in range -91 to 0, apply as is
-  if((volume_in >= -91) && (volume_in <= 0))
-    microphone_settings.volume[bChannelNumber] = volume_in;
-   else { // Need to convert the value
-     int16_t volume_tmp = volume_in >> ENC_NUM_OF_FP_BITS; // Value in range -128 to 127
-     volume_tmp = volume_tmp - 127; // Value in range -255 to 0. Need to have -91 to 0
-     volume_tmp = (volume_tmp*91)/255;
-     microphone_settings.volume[bChannelNumber] = volume_tmp;    
-  }
+  microphone_settings.volume[bChannelNumber] = volume_in / 256;
   microphone_settings.volume_db[bChannelNumber] = vol_to_db_convert(microphone_settings.mute[bChannelNumber], microphone_settings.volume[bChannelNumber]);
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX); i++) {
-    microphone_settings.volume_mul_db[0] = microphone_settings.volume_db[0]
+    microphone_settings.volume_mul_db[i] = (uint32_t)microphone_settings.volume_db[0]
       * microphone_settings.volume_db[i+1];
   }
 
@@ -217,26 +210,21 @@ void usb_microphone_current_status_set_handler(uint32_t blink_interval_ms_in)
   microphone_settings.status_updated = true;
 }
 
-void on_usb_microphone_tx_pre_load(uint8_t rhport, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting)
+void microphone_capture_task(void)
 {
-  tud_audio_write(usb_dummy_buffer, PDM_MIC_RATE_DEF/1000 * CFG_TUD_AUDIO_FUNC_1_FORMAT_1_N_BYTES_PER_SAMPLE_TX * CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX);
-}
-
-void on_usb_microphone_tx_post_load(uint8_t rhport, uint16_t n_bytes_copied, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting)
-{
-  uint32_t volume_db_left = microphone_settings.volume_mul_db[0];
-
-  // reading left microphone
-  int samples_read = machine_pdm_read_stream(pdm0, sample_buffer_l, SAMPLE_BUFFER_SIZE);
-  if(samples_read == SAMPLE_BUFFER_SIZE){
-    for(uint32_t i = 0; i < SAMPLE_BUFFER_SIZE; i++){
-      usb_dummy_buffer[i] = pdm_to_usb_sample_convert(sample_buffer_l[i], volume_db_left);
+    // Read complete 1-ms blocks from the capture clock, even when USB is idle.
+    if (ringbuf_available_data(&pdm0->ring_buffer) < pdm0->raw_buffer_size) return;
+    if (machine_pdm_read_stream(pdm0, sample_buffer_l, SAMPLE_BUFFER_SIZE) != SAMPLE_BUFFER_SIZE) return;
+    if (!usb_microphone_streaming()) return;
+    if (tu_fifo_remaining(tud_audio_get_ep_in_ff()) < sizeof(usb_dummy_buffer)) {
+        ++usb_capture_dropped_blocks;
+        return;
     }
-  } else {
-    for(uint32_t i = 0; i < SAMPLE_BUFFER_SIZE; i++){
-      usb_dummy_buffer[i] = 0;
+    for (unsigned i = 0; i < SAMPLE_BUFFER_SIZE; ++i) {
+        usb_dummy_buffer[i * 1] = pdm_to_usb_sample_convert(sample_buffer_l[i], microphone_settings.volume_mul_db[0]);
     }
-  }
+    if (tud_audio_write(usb_dummy_buffer, sizeof(usb_dummy_buffer)) != sizeof(usb_dummy_buffer))
+        ++usb_capture_dropped_blocks;
 }
 
 usb_audio_sample pdm_to_usb_sample_convert(int16_t sample, uint32_t volume_db)
@@ -269,7 +257,7 @@ void led_blinking_task(void)
   static uint32_t start_ms = 0;
   static bool led_state = false;
 
-  uint32_t cur_time_ms = board_millis();
+  uint32_t cur_time_ms = to_ms_since_boot(get_absolute_time());
 
   // Blink every interval ms
   if (cur_time_ms - start_ms < microphone_settings.blink_interval_ms) return;
@@ -285,7 +273,7 @@ void led_blinking_task(void)
 void status_update_task(void){
   static uint32_t prev_status_update__ms = 0;
 
-  uint32_t cur_time_ms = board_millis();
+  uint32_t cur_time_ms = to_ms_since_boot(get_absolute_time());
 
   // Update status 2 times per second
   if (cur_time_ms - prev_status_update__ms < 500) 

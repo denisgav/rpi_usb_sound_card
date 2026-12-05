@@ -37,25 +37,14 @@ STATIC void machine_pdm_deinit(machine_pdm_obj_t *self);
 
 // function is used in IRQ context
 STATIC void empty_dma(machine_pdm_obj_t *self, uint8_t *dma_buffer_p) {
-    uint32_t available_space = ringbuf_available_space(&self->ring_buffer);
-
-    //printf("Ring buffer available_space: %d \n", available_space);
-
-    if(available_space >= self->sizeof_half_dma_buffer_in_bytes){
-        // when space exists, copy samples into ring buffer
-        if (ringbuf_available_space(&self->ring_buffer) >= self->sizeof_half_dma_buffer_in_bytes) {
-            RING_BUF_ITEM_TYPE* data = (RING_BUF_ITEM_TYPE*)(dma_buffer_p);
-            uint32_t num_of_items = (self->sizeof_half_dma_buffer_in_bytes/ RING_BUF_ITEM_SIZE_IN_BYTES);
-            for (uint32_t i = 0; i < num_of_items; i++) {
-                if(ringbuf_push(&self->ring_buffer, data[i]) == false){
-                    return;
-                } else {
-                    //printf("Ring buffer push value [%d]: %d \n", i, data[i]);
-                }
-            }
-        }
-    } else {
+    if (ringbuf_available_space(&self->ring_buffer) < self->sizeof_half_dma_buffer_in_bytes) {
+        ++self->overrun_blocks;
         return;
+    }
+    for (uint32_t i = 0; i < self->sizeof_half_dma_buffer_in_bytes; i += sizeof(uint32_t)) {
+        uint32_t word;
+        memcpy(&word, dma_buffer_p + i, sizeof(word));
+        if (!ringbuf_push(&self->ring_buffer, word)) return;
     }
 }
 
@@ -132,26 +121,8 @@ STATIC int pio_configure(machine_pdm_obj_t *self) {
     self->prog_offset = pio_add_program(self->pio, self->pio_program);
     
 
-    // function
-    // pio_sm_config config = pio_get_default_sm_config();
-
-    // float clk_div = clock_get_hz(clk_sys) / (PDM_SIZEOF_DMA_BUFFER_IN_SAMPLES*1000 * PDM_DECIMATION * 4.0);
-    // sm_config_set_clkdiv(&config, clk_div);
-
-    // sm_config_set_in_pins(&config, self->gpio_data);
-    // sm_config_set_sideset(&config, 1, false, false);
-    // sm_config_set_sideset_pins(&config, self->gpio_clk);
-    // sm_config_set_in_shift(&config, false, false, 8);
-    // sm_config_set_fifo_join(&config, PIO_FIFO_JOIN_RX);  // double RX FIFO size
-
-    // //sm_config_set_wrap(&config, self->prog_offset, self->prog_offset + self->pio_program->length - 1);
-    // pio_sm_set_config(self->pio, self->sm, &config);
-
-    // pio_sm_init(self->pio, self->sm, self->prog_offset, &config);
-
-
     // PIO generated function
-    float clk_div = clock_get_hz(clk_sys) / (16000 * PDM_DECIMATION * 4.0);
+    float clk_div = clock_get_hz(clk_sys) / (self->rate * PDM_DECIMATION * 4.0);
     pdm_microphone_data_init(self->pio, self->sm, self->prog_offset,
         clk_div, self->gpio_data, self->gpio_clk);
 
@@ -164,28 +135,6 @@ STATIC void pio_deinit(machine_pdm_obj_t *self) {
         pio_sm_unclaim(self->pio, self->sm);
         pio_remove_program(self->pio, self->pio_program, self->prog_offset);
     }
-}
-
-// determine which DMA channel is associated to this IRQ
-STATIC uint dma_map_irq_to_channel(uint irq_index) {
-    for (uint ch = 0; ch < NUM_DMA_CHANNELS; ch++) {
-        if ((dma_irqn_get_channel_status(irq_index, ch))) {
-            return ch;
-        }
-    }
-    // This should never happen
-    return -1;
-}
-
-// note:  first DMA channel is mapped to the top half of buffer, second is mapped to the bottom half
-STATIC uint8_t *dma_get_buffer(machine_pdm_obj_t *self, uint channel) {
-    for (uint8_t ch = 0; ch < PDM_NUM_DMA_CHANNELS; ch++) {
-        if (self->dma_channel[ch] == channel) {
-            return self->dma_buffer + (self->sizeof_half_dma_buffer_in_bytes * ch);
-        }
-    }
-    // This should never happen
-    return NULL;
 }
 
 STATIC int dma_configure(machine_pdm_obj_t *self) {
@@ -234,45 +183,33 @@ STATIC int dma_configure(machine_pdm_obj_t *self) {
 }
 
 STATIC void dma_deinit(machine_pdm_obj_t *self) {
-    for (uint8_t ch = 0; ch < PDM_NUM_DMA_CHANNELS; ch++) {
-        int channel = self->dma_channel[ch];
-
-        // unchain the channel to prevent triggering a transfer in the chained-to channel
-        dma_channel_config dma_config = dma_get_channel_config(channel);
-        channel_config_set_chain_to(&dma_config, channel);
-        dma_channel_set_config(channel, &dma_config, false);
-
+    // Disable both IRQs and both chains before aborting either channel.
+    for (unsigned i = 0; i < PDM_NUM_DMA_CHANNELS; ++i) {
+        int channel = self->dma_channel[i];
         dma_irqn_set_channel_enabled(self->pdm_id, channel, false);
-        dma_channel_abort(channel);  // in case a transfer is in flight
+        dma_channel_config cfg = dma_get_channel_config(channel);
+        channel_config_set_chain_to(&cfg, channel);
+        dma_channel_set_config(channel, &cfg, false);
+    }
+    for (unsigned i = 0; i < PDM_NUM_DMA_CHANNELS; ++i) {
+        int channel = self->dma_channel[i];
+        dma_channel_abort(channel);
+        dma_irqn_acknowledge_channel(self->pdm_id, channel);
         dma_channel_unclaim(channel);
     }
 }
 
 STATIC void dma_irq_handler(uint8_t irq_index) {
-    int dma_channel = dma_map_irq_to_channel(irq_index);
-    if (dma_channel == -1) {
-        // This should never happen
-        return;
-    }
-
     machine_pdm_obj_t *self = machine_pdm_obj[irq_index];
-    if (self == NULL) {
-        // This should never happen
-        return;
+    if (!self) return;
+    for (unsigned i = 0; i < PDM_NUM_DMA_CHANNELS; ++i) {
+        int channel = self->dma_channel[i];
+        if (!dma_irqn_get_channel_status(irq_index, channel)) continue;
+        uint8_t *buffer = self->dma_buffer + i * self->sizeof_half_dma_buffer_in_bytes;
+        dma_irqn_acknowledge_channel(irq_index, channel);
+        empty_dma(self, buffer);
+        dma_channel_set_write_addr(channel, buffer, false);
     }
-
-    uint8_t *dma_buffer = dma_get_buffer(self, dma_channel);
-    if (dma_buffer == NULL) {
-        // This should never happen
-        return;
-    }
-
-    //printf("IRQ handling call. irq_index = %d. \n", irq_index);
-    
-    empty_dma(self, dma_buffer);
-    dma_irqn_acknowledge_channel(irq_index, dma_channel);
-    dma_channel_set_write_addr(dma_channel, dma_buffer, false);
-    
 }
 
 STATIC void dma_irq0_handler(void) {
@@ -289,17 +226,17 @@ STATIC int machine_pdm_init_helper(machine_pdm_obj_t *self,
     // ---- Check validity of arguments ----
     //
 
-    // does gpio_clk pin follow gpio_data pin?
-    // note:  gpio_data and WS are implemented as PIO sideset pins.  Sideset pins must be sequential.
-    if (gpio_clk != (gpio_data + 1)) {
-        //mp_raise_ValueError(MP_ERROR_TEXT("invalid gpio_clk (must be gpio_data+1)"));
+    // The PDM input and one-bit clock sideset need distinct GPIOs.
+    if (gpio_clk == gpio_data || gpio_clk >= NUM_BANK0_GPIOS || gpio_data >= NUM_BANK0_GPIOS) {
+        // Invalid GPIO assignment.
         return -1;
     }
 
     // is Ibuf valid?
-    uint32_t ring_buffer_len = PDM_SIZEOF_DMA_BUFFER_IN_BYTES;
+    uint32_t ring_buffer_len = 8 * PDM_SIZEOF_DMA_READ_BUFFER_IN_BYTES + sizeof(uint32_t);
     self->ring_buffer_storage = m_new(uint8_t, ring_buffer_len);
-    ringbuf_init(&self->ring_buffer, self->ring_buffer_storage, ring_buffer_len);
+    if (!self->ring_buffer_storage) return -3;
+    ringbuf_init(&self->ring_buffer, (uint32_t *)self->ring_buffer_storage, ring_buffer_len);
 
     self->gpio_data = gpio_data;
     self->gpio_clk = gpio_clk;
@@ -323,20 +260,19 @@ STATIC int machine_pdm_init_helper(machine_pdm_obj_t *self,
 
     Open_PDM_Filter_Init(&self->filter);
 
-    irq_configure(self);
     int err = pio_configure(self);
     if (err != 0) {
+        free(self->ring_buffer_storage);
         return err;
     }
     gpio_configure(self);
     err = dma_configure(self);
     if (err != 0) {
+        pio_deinit(self);
+        free(self->ring_buffer_storage);
         return err;
     }
-
-    pio_sm_set_enabled(self->pio, self->sm, true);
-    dma_channel_start(self->dma_channel[0]);
-
+    irq_configure(self);
     return 0;
 }
 
@@ -353,11 +289,14 @@ STATIC machine_pdm_obj_t* machine_pdm_make_new(uint8_t pdm_id,
         machine_pdm_deinit(self);
     }
 
-    self = m_new_obj(machine_pdm_obj_t);
+    self = calloc(1, sizeof(*self));
+    if (!self) return NULL;
     machine_pdm_obj[pdm_id] = self;
     self->pdm_id = pdm_id;
 
     if (machine_pdm_init_helper(self, gpio_data, gpio_clk) != 0) {
+        machine_pdm_obj[pdm_id] = NULL;
+        free(self);
         return NULL;
     }
     return self;
@@ -366,12 +305,13 @@ STATIC machine_pdm_obj_t* machine_pdm_make_new(uint8_t pdm_id,
 STATIC void machine_pdm_deinit(machine_pdm_obj_t *self){
     // use self->pio as in indication that I2S object has already been de-initialized
     if (self != NULL) {
-        pio_deinit(self);
+        pio_sm_set_enabled(self->pio, self->sm, false);
         dma_deinit(self);
         irq_deinit(self);
+        pio_deinit(self);
 
         self->pio = NULL;  // flag object as de-initialized
-        machine_pdm_obj[self->pdm_id] == NULL;
+        machine_pdm_obj[self->pdm_id] = NULL;
 
         free(self->ring_buffer_storage);
         free(self);
@@ -379,6 +319,7 @@ STATIC void machine_pdm_deinit(machine_pdm_obj_t *self){
 }
 
 int machine_pdm_read_stream(machine_pdm_obj_t *self, int16_t* buffer, size_t samples) {
+    if (!self || !buffer || samples < PDM_SIZEOF_DMA_BUFFER_IN_SAMPLES) return 0;
     int filter_stride = (self->filter.Fs / 1000);
     samples = (samples / filter_stride) * filter_stride;
 
@@ -397,19 +338,16 @@ int machine_pdm_read_stream(machine_pdm_obj_t *self, int16_t* buffer, size_t sam
     }
 
     // Read data from ring buffer
-    RING_BUF_ITEM_TYPE* data = (RING_BUF_ITEM_TYPE*)(self->read_raw_buffer);
+
     uint32_t num_bytes_needed_from_ringbuf = self->raw_buffer_size;
     uint32_t num_of_items = (num_bytes_needed_from_ringbuf / RING_BUF_ITEM_SIZE_IN_BYTES);
 
     //printf("Ring buffer pop: raw_buffer_size = %d. num_bytes_needed_from_ringbuf =  %d.  num_of_items = %d \n", self->raw_buffer_size, num_bytes_needed_from_ringbuf, num_of_items);
 
     for(uint32_t a_index = 0; a_index < num_of_items; a_index++){
-        if(ringbuf_pop(&self->ring_buffer, &(data[a_index])) == false) {
-            //printf("Can not pop from ring buffer \n");
-            break;
-        } else {
-            //printf("Ring buffer [%d] pop value %d \n", a_index, data[a_index]);
-        }
+        uint32_t word;
+        if (!ringbuf_pop(&self->ring_buffer, &word)) return 0;
+        memcpy(self->read_raw_buffer + a_index * sizeof(word), &word, sizeof(word));
     }
 
     uint8_t* in = self->read_raw_buffer;
@@ -417,9 +355,9 @@ int machine_pdm_read_stream(machine_pdm_obj_t *self, int16_t* buffer, size_t sam
 
     for (int i = 0; i < samples; i += filter_stride) {
 #if PDM_DECIMATION == 64
-        Open_PDM_Filter_64(in, out, self->filter_volume, &self->filter);
+        Open_PDM_Filter_64(in, (uint16_t *)out, self->filter_volume, &self->filter);
 #elif PDM_DECIMATION == 128
-        Open_PDM_Filter_128(in, out, self->filter_volume, &self->filter);
+        Open_PDM_Filter_128(in, (uint16_t *)out, self->filter_volume, &self->filter);
 #else
         #error "Unsupported PDM_DECIMATION value!"
 #endif
@@ -436,5 +374,22 @@ int machine_pdm_read_stream(machine_pdm_obj_t *self, int16_t* buffer, size_t sam
 machine_pdm_obj_t* create_machine_pdm(uint8_t pdm_id,
               mp_hal_pin_obj_t gpio_data, mp_hal_pin_obj_t gpio_clk)
 {
-    return machine_pdm_make_new(pdm_id, gpio_data, gpio_clk);
+    machine_pdm_obj_t *self = machine_pdm_make_new(pdm_id, gpio_data, gpio_clk);
+    if (self) {
+        dma_channel_start(self->dma_channel[0]);
+        pio_sm_set_enabled(self->pio, self->sm, true);
+    }
+    return self;
+}
+
+// Prepare both microphones before enabling either PDM clock.
+machine_pdm_obj_t *create_machine_pdm_stopped(uint8_t id, uint data, uint clk) {
+    return machine_pdm_make_new(id, data, clk);
+}
+
+bool machine_pdm_start_pair(machine_pdm_obj_t *left, machine_pdm_obj_t *right) {
+    if (!left || !right || left == right || left->pio != right->pio) return false;
+    dma_start_channel_mask((1u << left->dma_channel[0]) | (1u << right->dma_channel[0]));
+    pio_enable_sm_mask_in_sync(left->pio, (1u << left->sm) | (1u << right->sm));
+    return true;
 }

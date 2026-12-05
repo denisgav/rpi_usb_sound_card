@@ -27,7 +27,7 @@
 // 2. interrupt frequency (larger buffer size desirable to reduce interrupt frequency)
 #define PDM_DECIMATION       64
 #define PDM_SIZEOF_DMA_BUFFER_IN_SAMPLES 16
-#define PDM_SIZEOF_DMA_BUFFER_IN_BYTES (PDM_SIZEOF_DMA_BUFFER_IN_SAMPLES * (PDM_DECIMATION/8) * 2 * 2) // Max frequency is 16000. in worst case. 1ms contains 16 samples. Each sample is 2 bytes. Need to hold 2 buffers of this size
+#define PDM_SIZEOF_DMA_BUFFER_IN_BYTES (PDM_SIZEOF_DMA_BUFFER_IN_SAMPLES * (PDM_DECIMATION/8)) // Two half-ms raw PDM DMA blocks
 #define PDM_SIZEOF_DMA_READ_BUFFER_IN_BYTES (PDM_SIZEOF_DMA_BUFFER_IN_SAMPLES * (PDM_DECIMATION/8))
 #define PDM_NUM_DMA_CHANNELS (2)
 
@@ -72,6 +72,7 @@ typedef struct _machine_pdm_obj_t {
     ring_buf_t ring_buffer;
     uint8_t *ring_buffer_storage;
 
+    volatile uint32_t overrun_blocks;
     uint32_t raw_buffer_size;
     uint8_t read_raw_buffer[PDM_SIZEOF_DMA_BUFFER_IN_BYTES];
 
@@ -82,6 +83,10 @@ typedef struct _machine_pdm_obj_t {
 machine_pdm_obj_t* create_machine_pdm(uint8_t pdm_id,
               mp_hal_pin_obj_t gpio_data, mp_hal_pin_obj_t gpio_clk);
 
+
+// Both microphones must be newly prepared, stopped and on the same PIO.
+machine_pdm_obj_t *create_machine_pdm_stopped(uint8_t id, uint data, uint clk);
+bool machine_pdm_start_pair(machine_pdm_obj_t *left, machine_pdm_obj_t *right);
 
 int machine_pdm_read_stream(machine_pdm_obj_t *self, int16_t* buffer, size_t samples);
 
