@@ -36,6 +36,10 @@
 
 #include <pico/stdlib.h>
 
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+
 #include "usb_microphone.h"
 #include "main.h"
 
@@ -80,9 +84,17 @@ void usb_microphone_current_status_set_handler(uint32_t blink_interval_ms_in);
 
 //-------------------------
 
-void microphone_capture_task(void);
-void led_blinking_task(void);
-void status_update_task(void);
+static bool microphone_capture_task(void);
+static void usb_audio_thread(void *arg);
+static void led_blinking_task(void *arg);
+static void button_task(void *arg);
+
+// Single-element mailboxes: only the latest state matters.
+static QueueHandle_t blink_queue;
+static QueueHandle_t mute_queue;
+#define AUDIO_DRAIN_MAX_BLOCKS 8u
+#define BUTTON_POLL_MS 5u
+#define BUTTON_DEBOUNCE_SAMPLES 4u
 
 void refresh_pdm_connections()
 {
@@ -100,7 +112,6 @@ void refresh_pdm_connections()
 //           LED and button
 //---------------------------------------
 void setup_led_and_button();
-void button_mute_ISR(uint gpio, uint32_t events);
 //---------------------------------------
 
 usb_audio_sample pdm_to_usb_sample_convert(int16_t sample, uint32_t volume_db);
@@ -111,7 +122,6 @@ int main(void)
   microphone_settings.sample_rate  = PDM_MIC_RATE_DEF;
   microphone_settings.resolution = CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_TX;
   microphone_settings.blink_interval_ms = BLINK_NOT_MOUNTED;
-  microphone_settings.status_updated = false;
   microphone_settings.user_mute = false;
 
   setup_led_and_button();
@@ -121,11 +131,6 @@ int main(void)
   usb_microphone_set_current_sample_rate_set_handler(usb_microphone_current_sample_rate_handler);
   usb_microphone_set_current_resolution_set_handler(usb_microphone_current_resolution_handler);
   usb_microphone_set_current_status_set_handler(usb_microphone_current_status_set_handler);
-
-
-  usb_microphone_init();
-
-  refresh_pdm_connections();
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX + 1); i++)
   {
@@ -139,14 +144,36 @@ int main(void)
       * microphone_settings.volume_db[i+1];
   }
 
-  while (1)
-  {
-    usb_microphone_task(); // tinyusb device task
-    microphone_capture_task();
+  blink_queue = xQueueCreate(1, sizeof(uint32_t));
+  mute_queue = xQueueCreate(1, sizeof(bool));
+  if (!blink_queue || !mute_queue) panic("Microphone queue allocation failed");
+  xQueueOverwrite(blink_queue, &microphone_settings.blink_interval_ms);
+  xQueueOverwrite(mute_queue, &microphone_settings.user_mute);
 
-    led_blinking_task();
+  if (xTaskCreate(usb_audio_thread, "usb_audio", 1024, NULL, 3, NULL) != pdPASS ||
+      xTaskCreate(button_task, "button", 256, NULL, 2, NULL) != pdPASS ||
+      xTaskCreate(led_blinking_task, "led", 256, NULL, 1, NULL) != pdPASS) {
+    panic("FreeRTOS task creation failed");
+  }
+  vTaskStartScheduler();
+  panic("FreeRTOS scheduler returned");
+}
 
-    status_update_task();
+// Keep all TinyUSB calls and PDM consumption in one task. The DMA IRQs
+// continue filling the capture rings independently of the scheduler.
+static void usb_audio_thread(void *arg)
+{
+  (void)arg;
+  usb_microphone_init();
+  refresh_pdm_connections();
+  for (;;) {
+    usb_microphone_task();
+    // The audio task owns the mute state used by sample conversion.
+    xQueueReceive(mute_queue, &microphone_settings.user_mute, 0);
+    for (unsigned i = 0; i < AUDIO_DRAIN_MAX_BLOCKS; ++i) {
+      if (!microphone_capture_task()) break;
+    }
+    vTaskDelay(1);
   }
 }
 
@@ -157,11 +184,17 @@ int main(void)
 void setup_led_and_button(){
   gpio_init(LED_RED_PIN);
   gpio_set_dir(LED_RED_PIN, GPIO_OUT);
+  gpio_put(LED_RED_PIN, false);
 
   gpio_init(BTN_MUTE_PIN);
   gpio_set_dir(BTN_MUTE_PIN, GPIO_IN);
 
-  gpio_set_irq_enabled_with_callback(BTN_MUTE_PIN, GPIO_IRQ_EDGE_RISE, 1, button_mute_ISR);
+  // Default matches the previous rising-edge button configuration.
+#if BTN_MUTE_ACTIVE_HIGH
+  gpio_pull_down(BTN_MUTE_PIN);
+#else
+  gpio_pull_up(BTN_MUTE_PIN);
+#endif
 }
 //---------------------------------------
 
@@ -179,8 +212,6 @@ void usb_microphone_mute_handler(int8_t bChannelNumber, int8_t mute_in)
     microphone_settings.volume_mul_db[i] = (uint32_t)microphone_settings.volume_db[0]
       * microphone_settings.volume_db[i+1];
   }
-
-  microphone_settings.status_updated = true;
 }
 
 void usb_microphone_volume_handler(int8_t bChannelNumber, int16_t volume_in)
@@ -192,41 +223,37 @@ void usb_microphone_volume_handler(int8_t bChannelNumber, int16_t volume_in)
     microphone_settings.volume_mul_db[i] = (uint32_t)microphone_settings.volume_db[0]
       * microphone_settings.volume_db[i+1];
   }
-
-  microphone_settings.status_updated = true;
 }
 
 void usb_microphone_current_sample_rate_handler(uint32_t current_sample_rate_in)
 {
   microphone_settings.sample_rate = current_sample_rate_in;
   //refresh_pdm_connections();
-  microphone_settings.status_updated = true;
 }
 
 void usb_microphone_current_resolution_handler(uint8_t current_resolution_in)
 {
   microphone_settings.resolution = current_resolution_in;
   //refresh_pdm_connections();
-  microphone_settings.status_updated = true;
 }
 
 void usb_microphone_current_status_set_handler(uint32_t blink_interval_ms_in)
 {
   microphone_settings.blink_interval_ms = blink_interval_ms_in;
-  microphone_settings.status_updated = true;
+  xQueueOverwrite(blink_queue, &blink_interval_ms_in);
 }
 
-void microphone_capture_task(void)
+static bool microphone_capture_task(void)
 {
     // Read complete 1-ms blocks from the capture clock, even when USB is idle.
-    if (ringbuf_available_data(&pdm0->ring_buffer) < pdm0->raw_buffer_size) return;
-    if (ringbuf_available_data(&pdm1->ring_buffer) < pdm1->raw_buffer_size) return;
-    if (machine_pdm_read_stream(pdm0, sample_buffer_l, SAMPLE_BUFFER_SIZE) != SAMPLE_BUFFER_SIZE) return;
-    if (machine_pdm_read_stream(pdm1, sample_buffer_r, SAMPLE_BUFFER_SIZE) != SAMPLE_BUFFER_SIZE) return;
-    if (!usb_microphone_streaming()) return;
+    if (ringbuf_available_data(&pdm0->ring_buffer) < pdm0->raw_buffer_size) return false;
+    if (ringbuf_available_data(&pdm1->ring_buffer) < pdm1->raw_buffer_size) return false;
+    if (machine_pdm_read_stream(pdm0, sample_buffer_l, SAMPLE_BUFFER_SIZE) != SAMPLE_BUFFER_SIZE) return false;
+    if (machine_pdm_read_stream(pdm1, sample_buffer_r, SAMPLE_BUFFER_SIZE) != SAMPLE_BUFFER_SIZE) return false;
+    if (!usb_microphone_streaming()) return true;
     if (tu_fifo_remaining(tud_audio_get_ep_in_ff()) < sizeof(usb_dummy_buffer)) {
         ++usb_capture_dropped_blocks;
-        return;
+        return true;
     }
     for (unsigned i = 0; i < SAMPLE_BUFFER_SIZE; ++i) {
         usb_dummy_buffer[i * 2] = pdm_to_usb_sample_convert(sample_buffer_l[i], microphone_settings.volume_mul_db[0]);
@@ -234,6 +261,7 @@ void microphone_capture_task(void)
     }
     if (tud_audio_write(usb_dummy_buffer, sizeof(usb_dummy_buffer)) != sizeof(usb_dummy_buffer))
         ++usb_capture_dropped_blocks;
+    return true;
 }
 
 usb_audio_sample pdm_to_usb_sample_convert(int16_t sample, uint32_t volume_db)
@@ -259,46 +287,56 @@ usb_audio_sample pdm_to_usb_sample_convert(int16_t sample, uint32_t volume_db)
 }
 
 //--------------------------------------------------------------------+
-// BLINKING TASK
+// USB STATUS LED TASK
 //--------------------------------------------------------------------+
-void led_blinking_task(void)
+static void led_blinking_task(void *arg)
 {
-  static uint32_t start_ms = 0;
-  static bool led_state = false;
-
-  uint32_t cur_time_ms = to_ms_since_boot(get_absolute_time());
-
-  // Blink every interval ms
-  if (cur_time_ms - start_ms < microphone_settings.blink_interval_ms) return;
-  start_ms += microphone_settings.blink_interval_ms;
-
-  board_led_write(led_state);
-  led_state = 1 - led_state;
-}
-
-//--------------------------------------------------------------------+
-// STATUS UPDATE TASK
-//--------------------------------------------------------------------+
-void status_update_task(void){
-  static uint32_t prev_status_update__ms = 0;
-
-  uint32_t cur_time_ms = to_ms_since_boot(get_absolute_time());
-
-  // Update status 2 times per second
-  if (cur_time_ms - prev_status_update__ms < 500) 
-    return;
-
-  prev_status_update__ms = cur_time_ms;
-
-  gpio_put(LED_RED_PIN, microphone_settings.user_mute);
-
-
-  if(microphone_settings.status_updated == true){
-    microphone_settings.status_updated = false;
-    //display_ssd1306_info();
+  (void)arg;
+  bool led_state = false;
+  uint32_t interval_ms = BLINK_NOT_MOUNTED;
+  for (;;) {
+    xQueuePeek(blink_queue, &interval_ms, 0);
+    board_led_write(led_state);
+    led_state = !led_state;
+    const TickType_t delay = pdMS_TO_TICKS(interval_ms);
+    vTaskDelay(delay ? delay : 1);
   }
 }
 
-void button_mute_ISR(uint gpio, uint32_t events){
-  microphone_settings.user_mute = !microphone_settings.user_mute;
+//--------------------------------------------------------------------+
+// BUTTON TASK - software debounce, one toggle per press
+//--------------------------------------------------------------------+
+static bool button_pressed(void)
+{
+  return gpio_get(BTN_MUTE_PIN) == (BTN_MUTE_ACTIVE_HIGH != 0);
+}
+
+static void button_task(void *arg)
+{
+  (void)arg;
+  bool stable = button_pressed();
+  bool candidate = stable;
+  unsigned consecutive = 0;
+  bool muted = false;
+
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
+    const bool pressed = button_pressed();
+    if (pressed != candidate) {
+      candidate = pressed;
+      consecutive = 1;
+    } else if (consecutive < BUTTON_DEBOUNCE_SAMPLES) {
+      ++consecutive;
+    }
+
+    if (consecutive >= BUTTON_DEBOUNCE_SAMPLES && candidate != stable) {
+      stable = candidate;
+      if (stable) {
+        muted = !muted;
+        // Publish to audio task; red LED responds immediately.
+        xQueueOverwrite(mute_queue, &muted);
+        gpio_put(LED_RED_PIN, muted);
+      }
+    }
+  }
 }

@@ -8,6 +8,7 @@ add_executable(stereo_speaker
 
 target_include_directories(stereo_speaker PRIVATE 
     ${CMAKE_CURRENT_LIST_DIR}/inc
+    ${CMAKE_CURRENT_LIST_DIR}/../common/inc
     ${FREERTOS_KERNEL_PATH}/include/
     ${FREERTOS_KERNEL_PATH}/portable/ThirdParty/GCC/RP2040/include/
 )
