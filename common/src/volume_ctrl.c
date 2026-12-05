@@ -1,27 +1,18 @@
 #include "volume_ctrl.h"
 
-uint16_t vol_to_db_convert(bool channel_mute, uint16_t channel_volume){
-  if(channel_mute)
-    return 0;
-
-    // todo interpolate
-  channel_volume += CENTER_VOLUME_INDEX;
-  if (channel_volume < 0) channel_volume = 0;
-  if (channel_volume >= count_of(db_to_vol)) channel_volume = count_of(db_to_vol) - 1;
-  uint16_t vol_mul = db_to_vol[((uint16_t)channel_volume)];
-
-  return vol_mul;
+static uint16_t lookup_gain(bool mute, int32_t index) {
+    if (mute) return 0;
+    if (index < 0) index = 0;
+    if (index >= (int32_t)count_of(db_to_vol)) index = count_of(db_to_vol) - 1;
+    return db_to_vol[index];
 }
 
-uint16_t vol_to_db_convert_enc(bool channel_mute, uint16_t channel_volume){
-  if(channel_mute)
-      return 0;
+uint16_t vol_to_db_convert(bool mute, uint16_t volume) {
+    return lookup_gain(mute, (int16_t)volume + CENTER_VOLUME_INDEX);
+}
 
-    // todo interpolate
-  channel_volume += CENTER_VOLUME_INDEX << ENC_NUM_OF_FP_BITS;
-  if (channel_volume < 0) channel_volume = 0;
-  if (channel_volume >= count_of(db_to_vol) << ENC_NUM_OF_FP_BITS) channel_volume = (count_of(db_to_vol) << ENC_NUM_OF_FP_BITS) - 1;
-  uint16_t vol_mul = db_to_vol[((uint16_t)channel_volume) >> ENC_NUM_OF_FP_BITS];
-
-  return vol_mul;
+uint16_t vol_to_db_convert_enc(bool mute, uint16_t volume) {
+    int32_t index = (int16_t)volume + (CENTER_VOLUME_INDEX << ENC_NUM_OF_FP_BITS);
+    if (index < 0) index = 0;
+    return lookup_gain(mute, index >> ENC_NUM_OF_FP_BITS);
 }

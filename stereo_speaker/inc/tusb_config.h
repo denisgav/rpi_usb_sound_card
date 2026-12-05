@@ -70,7 +70,7 @@ extern "C" {
 #define CFG_TUD_ENABLED       1
 
 // Default is max speed that hardware controller could support with on-chip PHY
-#define CFG_TUD_MAX_SPEED     BOARD_TUD_MAX_SPEED
+#define CFG_TUD_MAX_SPEED     OPT_MODE_FULL_SPEED // BOARD_TUD_MAX_SPEED
 
 /* USB DMA on some MCUs can only access a specific SRAM region with restriction on alignment.
  * Tinyusb use follows macros to declare transferring memory so that they can be put
@@ -106,20 +106,35 @@ extern "C" {
 //--------------------------------------------------------------------
 
 #define CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX              2
+#define CFG_TUD_AUDIO_FUNC_1_N_FORMATS                  3
 
 // 16bit data in 16bit slots
-#define CFG_TUD_AUDIO_FUNC_1_N_BYTES_PER_SAMPLE_RX      2
-#define CFG_TUD_AUDIO_FUNC_1_RESOLUTION_RX              16
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_1_N_BYTES_PER_SAMPLE_RX      2
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX              16
+
+// Packed 24-bit USB PCM (expanded to 32-bit I2S slots)
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_2_N_BYTES_PER_SAMPLE_RX      3
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_2_RESOLUTION_RX              24
+
+// 32bit data in 32bit slots
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_3_N_BYTES_PER_SAMPLE_RX      4
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_3_RESOLUTION_RX              32
 
 // UAC1 Full-Speed endpoint size
 #define CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE_FS     48000
-#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_FS           TUD_AUDIO_EP_SIZE(false, CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE_FS, CFG_TUD_AUDIO_FUNC_1_N_BYTES_PER_SAMPLE_RX, CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX)
 
-#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX          CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_FS
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_1_EP_OUT_SZ_FS           TUD_AUDIO_EP_SIZE(false, CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE_FS, CFG_TUD_AUDIO_FUNC_1_FORMAT_1_N_BYTES_PER_SAMPLE_RX, CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX)
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_2_EP_OUT_SZ_FS           TUD_AUDIO_EP_SIZE(false, CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE_FS, CFG_TUD_AUDIO_FUNC_1_FORMAT_2_N_BYTES_PER_SAMPLE_RX, CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX)
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_3_EP_OUT_SZ_FS           TUD_AUDIO_EP_SIZE(false, CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE_FS, CFG_TUD_AUDIO_FUNC_1_FORMAT_3_N_BYTES_PER_SAMPLE_RX, CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX)
+
+#define TU_MAX3(_x, _y, _z)        (TU_MAX(TU_MAX(_x, _y), _z))
+
+#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX          TU_MAX3(CFG_TUD_AUDIO_FUNC_1_FORMAT_1_EP_OUT_SZ_FS, CFG_TUD_AUDIO_FUNC_1_FORMAT_2_EP_OUT_SZ_FS, CFG_TUD_AUDIO_FUNC_1_FORMAT_3_EP_OUT_SZ_FS)
 
 // AUDIO_FEEDBACK_METHOD_FIFO_COUNT needs buffer size >= 4* EP size to work correctly
 // Example read FIFO every 1ms (8 HS frames), so buffer size should be 8 times larger for HS device
-#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ       (4 * CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_FS)
+
+#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ       (4 * CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX)
 
 // Enable OUT EP
 #define CFG_TUD_AUDIO_ENABLE_EP_OUT                 1

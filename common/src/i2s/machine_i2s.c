@@ -125,30 +125,19 @@ STATIC void empty_dma(machine_i2s_obj_t *self, uint8_t *dma_buffer_p) {
 
 // function is used in IRQ context
 STATIC uint32_t feed_dma(machine_i2s_obj_t *self, uint8_t *dma_buffer_p) {
-    // when data exists, copy samples from ring buffer
-    uint32_t available_data_bytes = ringbuf_available_data(&self->ring_buffer);
-
-    if (available_data_bytes >= self->sizeof_half_dma_buffer_in_bytes) {
-        // copy a block of samples from the ring buffer to the dma buffer.
-        // STM32 HAL API has a stereo I2S implementation, but not mono
-        // mono format is implemented by duplicating each sample into both L and R channels.
-
-        RING_BUF_ITEM_TYPE* data = (RING_BUF_ITEM_TYPE*)(dma_buffer_p);
-
-        uint32_t num_of_items = (self->sizeof_half_dma_buffer_in_bytes/RING_BUF_ITEM_SIZE_IN_BYTES);
-
-        for (uint32_t i = 0; i < num_of_items; i++) {
-            if(ringbuf_pop(&self->ring_buffer, &data[i]) == false){
-                return i*RING_BUF_ITEM_SIZE_IN_BYTES;
-            }
-        }
-
-    } else {
-        // underflow.  clear buffer to transmit "silence" on the I2S bus
-        //available_data_bytes = self->sizeof_half_dma_buffer_in_bytes;
-        //available_data_transfers = available_data_bytes/transfer_size_in_bytes;
-        memset(dma_buffer_p, 0, self->sizeof_half_dma_buffer_in_bytes);
+    // Consume only whole stereo frames; silence only the missing tail.
+    const uint32_t frame_bytes = 2u * (self->bits / 8u);
+    uint32_t bytes = ringbuf_available_data(&self->ring_buffer);
+    if (bytes > self->sizeof_half_dma_buffer_in_bytes)
+        bytes = self->sizeof_half_dma_buffer_in_bytes;
+    bytes -= bytes % frame_bytes;
+    uint32_t *data = (uint32_t *)dma_buffer_p;
+    uint32_t i = 0;
+    for (; i < bytes / sizeof(uint32_t); ++i) {
+        if (!ringbuf_pop(&self->ring_buffer, &data[i])) break;
     }
+    uint32_t copied = i * sizeof(uint32_t);
+    memset(dma_buffer_p + copied, 0, self->sizeof_half_dma_buffer_in_bytes - copied);
     return self->sizeof_half_dma_buffer_in_bytes;
 }
 
@@ -443,13 +432,12 @@ STATIC int machine_i2s_init_helper(machine_i2s_obj_t *self,
         return -3;
     }
 
-    // is Rate valid?
-    // Not checked
+    if (i2s_rate <= 0 || i2s_rate > 96000) return -4;
 
     // is Ibuf valid?
-    if (ring_buffer_len > 0) {
+    if (ring_buffer_len >= 8 && ring_buffer_len % 4 == 0) {
         self->ring_buffer_storage = m_new(uint8_t, ring_buffer_len);
-        ;
+        if (!self->ring_buffer_storage) return -5;
         ringbuf_init(&self->ring_buffer, self->ring_buffer_storage, ring_buffer_len);
     } else {
         //mp_raise_ValueError(MP_ERROR_TEXT("invalid ibuf"));
@@ -463,10 +451,10 @@ STATIC int machine_i2s_init_helper(machine_i2s_obj_t *self,
     self->bits = i2s_bits;
     self->rate = i2s_rate;
 
-    memset(self->dma_buffer, 0, ring_buffer_len);
+    memset(self->dma_buffer, 0, sizeof self->dma_buffer);
 
     //self->sizeof_half_dma_buffer_in_bytes = ((self->rate+999)/1000) * ((i2s_bits == 32) ? 8 : 4);
-    self->sizeof_half_dma_buffer_in_bytes = (self->rate/1000) * ((i2s_bits == 32) ? 8 : 4) / 2;
+    self->sizeof_half_dma_buffer_in_bytes = ((self->rate + 999) / 1000) * (dma_get_bits(self->mode, self->bits) / 8) * 2;
 
     irq_configure(self);
     int err = pio_configure(self);
@@ -536,7 +524,7 @@ STATIC void machine_i2s_deinit(machine_i2s_obj_t *self){
         irq_deinit(self);
 
         self->pio = NULL;  // flag object as de-initialized
-        machine_i2s_obj[self->i2s_id] == NULL;
+        machine_i2s_obj[self->i2s_id] = NULL;
 
         free(self->ring_buffer_storage);
         free(self);

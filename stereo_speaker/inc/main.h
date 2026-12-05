@@ -7,7 +7,7 @@
 
 #include "speaker_settings.h"
 
-#define SAMPLE_BUFFER_SIZE  (96000/1000) // MAX sample rate divided by 1000. Size of 1 ms sample
+#define SAMPLE_BUFFER_SIZE  ((CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE_FS + 999u) / 1000u + 1u) // asynchronous headroom
 
 //-------------------------
 

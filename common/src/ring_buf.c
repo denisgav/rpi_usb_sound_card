@@ -30,7 +30,6 @@ bool ringbuf_push(ring_buf_t *rbuf, RING_BUF_ITEM_TYPE data) {
 }
 
 bool ringbuf_pop(ring_buf_t *rbuf, RING_BUF_ITEM_TYPE *data) {
-    stdio_flush();
     if (rbuf->head == rbuf->tail) {
         // empty
         return false;
@@ -59,17 +58,11 @@ bool ringbuf_is_full(ring_buf_t *rbuf) {
 }
 
 uint32_t ringbuf_available_data(ring_buf_t *rbuf) {
-    if(rbuf->tail >= rbuf->head){
-        return (rbuf->tail - rbuf->head) * RING_BUF_ITEM_SIZE_IN_BYTES;
-    } else {
-        return (rbuf->size + rbuf->tail - rbuf->head) * RING_BUF_ITEM_SIZE_IN_BYTES;
-    }
+    const uint32_t head = rbuf->head;
+    const uint32_t tail = rbuf->tail;
+    return (tail >= head ? tail - head : rbuf->size - head + tail) * RING_BUF_ITEM_SIZE_IN_BYTES;
 }
 
 uint32_t ringbuf_available_space(ring_buf_t *rbuf) {
-    if(rbuf->tail >= rbuf->head){
-        return (rbuf->size - (rbuf->tail - rbuf->head)) * RING_BUF_ITEM_SIZE_IN_BYTES;
-    } else {
-        return (rbuf->size - (rbuf->size + rbuf->tail - rbuf->head)) * RING_BUF_ITEM_SIZE_IN_BYTES;
-    }
+    return (rbuf->size - 1u) * RING_BUF_ITEM_SIZE_IN_BYTES - ringbuf_available_data(rbuf);
 }

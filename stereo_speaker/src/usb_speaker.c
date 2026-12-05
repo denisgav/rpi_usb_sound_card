@@ -2,14 +2,13 @@
 #include "common_types.h"
 #include "volume_ctrl.h"
 
-// List of supported sample rates
-#if defined(__RX__)
-  const uint32_t sample_rates[] = {44100, 48000, 88200, 96000};
-#else
-  const uint32_t sample_rates[] = {44100, 48000, 88200, 96000};
-#endif
+#include "main.h"
 
-uint32_t current_sample_rate  = 48000;
+// List of supported sample rates
+const uint32_t sample_rates[] = {44100, 48000};
+
+
+uint32_t current_sample_rate  = I2S_SPK_RATE_DEF;
 
 #define N_SAMPLE_RATES  TU_ARRAY_SIZE(sample_rates)
 
@@ -23,12 +22,11 @@ int8_t mute[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1];       // +1 for master chan
 int16_t volume[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1];    // +1 for master channel 0
 
 // Resolution per format
-const uint8_t resolutions_per_format[1] = {CFG_TUD_AUDIO_FUNC_1_RESOLUTION_RX};
-// const uint8_t resolutions_per_format[CFG_TUD_AUDIO_FUNC_1_N_FORMATS] = {CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX,
-//                                                                         CFG_TUD_AUDIO_FUNC_1_FORMAT_2_RESOLUTION_RX,
-//                                                                         CFG_TUD_AUDIO_FUNC_1_FORMAT_3_RESOLUTION_RX};
+const uint8_t resolutions_per_format[CFG_TUD_AUDIO_FUNC_1_N_FORMATS] = {CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX,
+                                                                         CFG_TUD_AUDIO_FUNC_1_FORMAT_2_RESOLUTION_RX,
+                                                                         CFG_TUD_AUDIO_FUNC_1_FORMAT_3_RESOLUTION_RX};
 // Current resolution, update on format change
-uint8_t current_resolution = CFG_TUD_AUDIO_FUNC_1_RESOLUTION_RX; //CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX;
+uint8_t current_resolution = CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX;
 
 //----------------------------------------
 // Functions declared in the header:
@@ -49,7 +47,7 @@ void usb_speaker_init()
 
   for(int ch_idx = 0; ch_idx < CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1; ch_idx++){
     mute[ch_idx] = 0;
-    volume[ch_idx] = MAX_VOLUME;
+    volume[ch_idx] = DEFAULT_VOLUME;
   }
 
   TU_LOG1("Headset running\r\n");
@@ -145,7 +143,10 @@ static bool audio10_set_req_ep(tusb_control_request_t const *p_request, uint8_t 
         // Request uses 3 bytes
         TU_VERIFY(p_request->wLength == 3);
 
-        current_sample_rate = tu_unaligned_read32(pBuff) & 0x00FFFFFF;
+        uint32_t rate = (uint32_t)pBuff[0] | ((uint32_t)pBuff[1] << 8) | ((uint32_t)pBuff[2] << 16);
+        TU_VERIFY(rate == 44100 || rate == 48000);
+        if (rate == current_sample_rate) return true;
+        current_sample_rate = rate;
 
         if(usb_speaker_current_sample_rate_set_handler)
         {
@@ -168,46 +169,17 @@ static bool audio10_set_req_ep(tusb_control_request_t const *p_request, uint8_t 
 }
 
 static bool audio10_get_req_ep(uint8_t rhport, tusb_control_request_t const *p_request) {
-  uint8_t ctrlSel = TU_U16_HIGH(p_request->wValue);
-
-  switch (ctrlSel) {
-    case AUDIO10_EP_CTRL_SAMPLING_FREQ:
-      if (p_request->bRequest == AUDIO10_CS_REQ_GET_CUR) {
-        TU_LOG2("EP get current freq\r\n");
-
-        uint8_t freq[3];
-        freq[0] = (uint8_t) (current_sample_rate & 0xFF);
-        freq[1] = (uint8_t) ((current_sample_rate >> 8) & 0xFF);
-        freq[2] = (uint8_t) ((current_sample_rate >> 16) & 0xFF);
-        return tud_audio_buffer_and_schedule_control_xfer(rhport, p_request, freq, sizeof(freq));
-      }
-      break;
-
-    //   else if (request->bRequest == AUDIO_CS_REQ_RANGE)
-    // {
-    //   audio_control_range_4_n_t(N_SAMPLE_RATES) rangef =
-    //   {
-    //     .wNumSubRanges = tu_htole16(N_SAMPLE_RATES)
-    //   };
-    //   TU_LOG1("Clock get %d freq ranges\r\n", N_SAMPLE_RATES);
-    //   for(uint8_t i = 0; i < N_SAMPLE_RATES; i++)
-    //   {
-    //     rangef.subrange[i].bMin = (int32_t) sample_rates[i];
-    //     rangef.subrange[i].bMax = (int32_t) sample_rates[i];
-    //     rangef.subrange[i].bRes = 0;
-    //     TU_LOG1("Range %d (%d, %d, %d)\r\n", i, (int)rangef.subrange[i].bMin, (int)rangef.subrange[i].bMax, (int)rangef.subrange[i].bRes);
-    //   }
-
-    //   return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)request, &rangef, sizeof(rangef));
-    // }
-
-    // Unknown/Unsupported control
-    default:
-      TU_BREAKPOINT();
-      return false;
+  TU_VERIFY(p_request->wValue == (AUDIO10_EP_CTRL_SAMPLING_FREQ << 8));
+  uint32_t rate;
+  switch (p_request->bRequest) {
+    case AUDIO10_CS_REQ_GET_CUR: rate = current_sample_rate; break;
+    case AUDIO10_CS_REQ_GET_MIN: rate = sample_rates[0]; break;
+    case AUDIO10_CS_REQ_GET_MAX: rate = sample_rates[N_SAMPLE_RATES - 1]; break;
+    case AUDIO10_CS_REQ_GET_RES: rate = sample_rates[1] - sample_rates[0]; break;
+    default: return false;
   }
-
-  return false;
+  uint8_t freq[3] = {(uint8_t)rate, (uint8_t)(rate >> 8), (uint8_t)(rate >> 16)};
+  return tud_audio_buffer_and_schedule_control_xfer(rhport, p_request, freq, sizeof(freq));
 }
 
 static bool audio10_set_req_entity(tusb_control_request_t const *p_request, uint8_t *pBuff) {
@@ -363,8 +335,9 @@ bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const * p_reque
 
   // Clear buffer when streaming format is changed
   //spk_data_size = 0;
-  if(alt != 0)
+  if (itf == ITF_NUM_AUDIO_STREAMING_SPK && alt != 0)
   {
+    TU_VERIFY(alt <= CFG_TUD_AUDIO_FUNC_1_N_FORMATS);
     current_resolution = resolutions_per_format[alt-1];
     if(usb_speaker_current_resolution_set_handler)
     {
@@ -465,10 +438,12 @@ bool tud_audio_rx_done_isr(uint8_t rhport, uint16_t n_bytes_received,
   (void)ep_out;
   (void)cur_alt_setting;
 
-  if(usb_speaker_tud_audio_rx_done_pre_read_handler)
-  {
-  	usb_speaker_tud_audio_rx_done_pre_read_handler(rhport, n_bytes_received, func_id, ep_out, cur_alt_setting);
-  }  
+  // Audio will b processed in infinite loop
+  // Not in ISR
+  // if(usb_speaker_tud_audio_rx_done_pre_read_handler)
+  // {
+  // 	usb_speaker_tud_audio_rx_done_pre_read_handler(rhport, n_bytes_received, func_id, ep_out, cur_alt_setting);
+  // }  
 
   return true;
 }

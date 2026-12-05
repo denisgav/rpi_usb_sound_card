@@ -25,6 +25,10 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
+
+// Set to 1 for bit-transparent playback (ignores software volume/mute).
+#define AUDIO_BYPASS_GAIN 0
 
 #include <pico/stdlib.h>
 
@@ -46,7 +50,7 @@ speaker_settings_t speaker_settings;
 //i2s_32b_audio_sample spk_i2s_buffer[SAMPLE_BUFFER_SIZE];
 i2s_32b_audio_sample spk_32b_i2s_buffer[SAMPLE_BUFFER_SIZE];
 i2s_16b_audio_sample spk_16b_i2s_buffer[SAMPLE_BUFFER_SIZE];
-int32_t spk_buf[CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ / 4];
+uint8_t spk_buf[CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX];
 
 void led_blinking_task(void);
 void status_update_task(void);
@@ -88,7 +92,7 @@ void display_ssd1306_info();
 int main(void)
 {
   speaker_settings.sample_rate  = I2S_SPK_RATE_DEF;
-  speaker_settings.resolution = CFG_TUD_AUDIO_FUNC_1_RESOLUTION_RX; //CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX;
+  speaker_settings.resolution = CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX;
   speaker_settings.blink_interval_ms = BLINK_NOT_MOUNTED;
   speaker_settings.status_updated = false;
 
@@ -99,8 +103,10 @@ int main(void)
   usb_speaker_set_current_sample_rate_set_handler(usb_speaker_current_sample_rate_handler);
   usb_speaker_set_current_resolution_set_handler(usb_speaker_current_resolution_handler);
   usb_speaker_set_current_status_set_handler(usb_speaker_current_status_set_handler);
-
-  usb_speaker_set_tud_audio_rx_done_pre_read_set_handler(usb_speaker_tud_audio_rx_done_pre_read_handler);
+  
+  // Audio will b processed in infinite loop
+  // Not in ISR
+  // usb_speaker_set_tud_audio_rx_done_pre_read_set_handler(usb_speaker_tud_audio_rx_done_pre_read_handler);
   
   usb_speaker_init();
   refresh_i2s_connections();
@@ -112,12 +118,14 @@ int main(void)
   }
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX); i++) {
-    speaker_settings.volume_mul_db[i] = speaker_settings.volume_db[0]
-      * speaker_settings.volume_db[i+1];
+    speaker_settings.volume_mul_db[i] = (uint32_t)speaker_settings.volume_db[0]
+      * (uint32_t)speaker_settings.volume_db[i+1];
   }
 
   while (1) {
     usb_speaker_task();
+
+    usb_speaker_tud_audio_rx_done_pre_read_handler(0, tud_audio_available(), 0, 0, 0);
 
     led_blinking_task();
 
@@ -140,7 +148,7 @@ void setup_ssd1306(){
   ssd1306_clear(&disp);
 
   ssd1306_draw_string(&disp, 4, 16, 1, "Raspberry pi pico");
-  ssd1306_draw_string(&disp, 8, 32, 1, "USB UAC2 speaker");
+  ssd1306_draw_string(&disp, 8, 32, 1, "USB UAC1 speaker");
   ssd1306_show(&disp);
 }
 //-------------------------
@@ -158,8 +166,8 @@ void usb_speaker_mute_handler(int8_t bChannelNumber, int8_t mute_in)
   speaker_settings.volume_db[bChannelNumber] = vol_to_db_convert_enc(speaker_settings.mute[bChannelNumber], speaker_settings.volume[bChannelNumber]);
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX); i++) {
-    speaker_settings.volume_mul_db[i] = speaker_settings.volume_db[0]
-      * speaker_settings.volume_db[i+1];
+    speaker_settings.volume_mul_db[i] = (uint32_t)speaker_settings.volume_db[0]
+      * (uint32_t)speaker_settings.volume_db[i+1];
   }
 
   speaker_settings.status_updated = true;
@@ -171,8 +179,8 @@ void usb_speaker_volume_handler(int8_t bChannelNumber, int16_t volume_in)
   speaker_settings.volume_db[bChannelNumber] = vol_to_db_convert_enc(speaker_settings.mute[bChannelNumber], speaker_settings.volume[bChannelNumber]);
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX); i++) {
-    speaker_settings.volume_mul_db[i] = speaker_settings.volume_db[0]
-      * speaker_settings.volume_db[i+1];
+    speaker_settings.volume_mul_db[i] = (uint32_t)speaker_settings.volume_db[0]
+      * (uint32_t)speaker_settings.volume_db[i+1];
   }
 
   speaker_settings.status_updated = true;
@@ -180,6 +188,7 @@ void usb_speaker_volume_handler(int8_t bChannelNumber, int16_t volume_in)
 
 void usb_speaker_current_sample_rate_handler(uint32_t current_sample_rate_in)
 {
+  if (speaker_settings.sample_rate == current_sample_rate_in) return;
   speaker_settings.sample_rate = current_sample_rate_in;
   refresh_i2s_connections();
   speaker_settings.status_updated = true;
@@ -187,8 +196,10 @@ void usb_speaker_current_sample_rate_handler(uint32_t current_sample_rate_in)
 
 void usb_speaker_current_resolution_handler(uint8_t current_resolution_in)
 {
+  if (speaker_settings.resolution == current_resolution_in) return;
+  bool slot_changed = (speaker_settings.resolution == 16) != (current_resolution_in == 16);
   speaker_settings.resolution = current_resolution_in;
-  refresh_i2s_connections();
+  if (slot_changed) refresh_i2s_connections();
   speaker_settings.status_updated = true;
 }
 
@@ -205,18 +216,31 @@ void usb_speaker_tud_audio_rx_done_pre_read_handler(uint8_t rhport, uint16_t n_b
 
   if(speaker_i2s0 && (speaker_settings.blink_interval_ms == BLINK_STREAMING)){
     // Speaker data size received in the last frame
-    uint16_t usb_spk_data_size = tud_audio_read(spk_buf, n_bytes_received);
+    const uint16_t frame_bytes = speaker_settings.resolution == 16 ? 4u :
+                                 speaker_settings.resolution == 24 ? 6u : 8u;
+    // Leave audio in TinyUSB until the downstream ring can accept it.
+    const uint32_t output_frame_bytes = speaker_settings.resolution == 16 ? 4u : 8u;
+    const uint32_t free_frames = ringbuf_available_space(&speaker_i2s0->ring_buffer) / output_frame_bytes;
+    uint16_t to_read = n_bytes_received;
+    if (to_read > free_frames * frame_bytes)
+      to_read = free_frames * frame_bytes;
+    if (to_read > SAMPLE_BUFFER_SIZE * frame_bytes)
+      to_read = SAMPLE_BUFFER_SIZE * frame_bytes;
+    to_read -= to_read % frame_bytes;
+    if (!to_read) return;
+    uint16_t usb_spk_data_size = tud_audio_read(spk_buf, to_read);
     uint16_t usb_sample_count = 0;
 
     if (speaker_settings.resolution == 16)
     {
-      int16_t *in = (int16_t *) spk_buf;
+      
       usb_sample_count = usb_spk_data_size/4; // 4 bytes per sample 2b left, 2b right
 
-      if(usb_sample_count >= speaker_settings.samples_in_i2s_frame_min){
+      if(usb_sample_count > 0){
         for (int i = 0; i < usb_sample_count; i++) {
-          int16_t left = in[i*2 + 0];
-          int16_t right = in[i*2 + 1];
+          int16_t left, right;
+          memcpy(&left, spk_buf + i*4, 2);
+          memcpy(&right, spk_buf + i*4 + 2, 2);
 
           left = usb_to_i2s_16b_sample_convert(left, volume_db_left);
           right = usb_to_i2s_16b_sample_convert(right, volume_db_right);
@@ -229,13 +253,22 @@ void usb_speaker_tud_audio_rx_done_pre_read_handler(uint8_t rhport, uint16_t n_b
     }
     else 
     {
-      int32_t *in = (int32_t *) spk_buf;
-      usb_sample_count = usb_spk_data_size/8; // 8 bytes per sample 4b left, 4b right
+      usb_sample_count = usb_spk_data_size/frame_bytes;
 
-      if(usb_sample_count >= speaker_settings.samples_in_i2s_frame_min){
+      if(usb_sample_count > 0){
         for (int i = 0; i < usb_sample_count; i++) {
-          int32_t left = in[i*2 + 0];
-          int32_t right = in[i*2 + 1];
+          int32_t left, right;
+          const uint8_t *p = spk_buf + i * frame_bytes;
+          if (frame_bytes == 6) {
+            // Left-align packed signed PCM in 32-bit I2S words.
+            uint32_t l = ((uint32_t)p[0] << 8) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 24);
+            uint32_t r = ((uint32_t)p[3] << 8) | ((uint32_t)p[4] << 16) | ((uint32_t)p[5] << 24);
+            memcpy(&left, &l, 4);
+            memcpy(&right, &r, 4);
+          } else {
+            memcpy(&left, p, 4);
+            memcpy(&right, p + 4, 4);
+          }
 
           left = usb_to_i2s_32b_sample_convert(left, volume_db_left);
           right = usb_to_i2s_32b_sample_convert(right, volume_db_right);
@@ -252,18 +285,24 @@ void usb_speaker_tud_audio_rx_done_pre_read_handler(uint8_t rhport, uint16_t n_b
 
 int32_t usb_to_i2s_32b_sample_convert(int32_t sample, uint32_t volume_db)
 {
-  int64_t sample_tmp = (int64_t)sample * (int64_t)volume_db;
-  sample_tmp = sample_tmp>>(15+15);
+  if (AUDIO_BYPASS_GAIN) return sample;
+  // Limit combined Q30 gain to unity to avoid digital clipping.
+  if (volume_db > (1u << 30)) volume_db = 1u << 30;
+  int64_t sample_tmp = ((int64_t)sample * (int64_t)volume_db) >> 30;
+  if (sample_tmp > INT32_MAX) return INT32_MAX;
+  if (sample_tmp < INT32_MIN) return INT32_MIN;
   return (int32_t)sample_tmp;
-  //return (int32_t)sample;
 }
 
 int16_t usb_to_i2s_16b_sample_convert(int16_t sample, uint32_t volume_db)
 {
-  int64_t sample_tmp = (int64_t)sample * (int64_t)volume_db;
-  sample_tmp = sample_tmp>>(15+15);
+  if (AUDIO_BYPASS_GAIN) return sample;
+  // Limit combined Q30 gain to unity to avoid digital clipping.
+  if (volume_db > (1u << 30)) volume_db = 1u << 30;
+  int64_t sample_tmp = ((int64_t)sample * (int64_t)volume_db) >> 30;
+  if (sample_tmp > INT16_MAX) return INT16_MAX;
+  if (sample_tmp < INT16_MIN) return INT16_MIN;
   return (int16_t)sample_tmp;
-  //return (int16_t)sample;
 }
 
 //--------------------------------------------------------------------+
