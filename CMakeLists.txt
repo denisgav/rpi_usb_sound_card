@@ -93,7 +93,7 @@ target_link_libraries(pico_ssd1306 INTERFACE pico_stdlib hardware_i2c)
 
 ###################################################
 
-# add_subdirectory("stereo_microphone_i2s")
+add_subdirectory("stereo_microphone_i2s")
 add_subdirectory("stereo_speaker")
 
 add_subdirectory("hello_microphone_pdm")

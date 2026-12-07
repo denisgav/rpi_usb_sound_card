@@ -24,8 +24,11 @@ enum
   BLINK_SUSPENDED = 2500,
 };
 
+#define AUDIO_SAMPLE_RATE   CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE
+
 void usb_microphone_init();
 void usb_microphone_task();
+bool usb_microphone_streaming(void);
 
 // Callback functions:
 typedef void (*usb_microphone_mute_set_cb_t)(int8_t bChannelNumber, int8_t mute);
@@ -36,8 +39,6 @@ typedef void (*usb_microphone_current_resolution_set_cb_t)(uint8_t current_resol
 
 typedef void (*usb_microphone_current_status_set_cb_t)(uint32_t blink_interval_ms);
 
-typedef void (*usb_microphone_tx_pre_load_cb_t)(uint8_t rhport, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting);
-typedef void (*usb_microphone_tx_post_load_cb_t)(uint8_t rhport, uint16_t n_bytes_copied, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting);
 
 void usb_microphone_set_mute_set_handler(usb_microphone_mute_set_cb_t handler);
 void usb_microphone_set_volume_set_handler(usb_microphone_volume_set_cb_t handler);
@@ -46,9 +47,6 @@ void usb_microphone_set_current_sample_rate_set_handler(usb_microphone_current_s
 void usb_microphone_set_current_resolution_set_handler(usb_microphone_current_resolution_set_cb_t handler);
 
 void usb_microphone_set_current_status_set_handler(usb_microphone_current_status_set_cb_t handler);
-
-void usb_microphone_set_tx_pre_load_handler(usb_microphone_tx_pre_load_cb_t handler);
-void usb_microphone_set_tx_post_load_handler(usb_microphone_tx_post_load_cb_t handler);
 
 
 #endif

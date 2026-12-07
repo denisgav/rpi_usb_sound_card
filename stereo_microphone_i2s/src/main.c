@@ -25,26 +25,30 @@
 
 #include <stdio.h>
 #include <string.h>
-
 #include <pico/stdlib.h>
-
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
 #include "usb_microphone.h"
-
 #include "main.h"
 #include "i2s/machine_i2s.h"
 #include "volume_ctrl.h"
-
 #include "ssd1306/ssd1306.h"
 
-// Pointer to I2S handler
-machine_i2s_obj_t* i2s0 = NULL;
-
+machine_i2s_obj_t *i2s0;
+static ssd1306_t disp;
+static QueueHandle_t status_queue;
+static void status_thread(void *arg);
+static void setup_ssd1306(void);
+static void display_ssd1306_info(const microphone_settings_t *settings);
+static i2s_32b_audio_sample capture_buffer[USB_MIC_SAMPLE_BUFFER_SIZE];
+static uint8_t usb_buffer[USB_MIC_SAMPLE_BUFFER_SIZE * 2 * 3];
+_Static_assert(I2S_MIC_BPS == 32, "INMP441 requires 32-bit I2S slots");
+volatile uint32_t usb_capture_dropped_blocks;
+#define I2S_CAPTURE_RING_BYTES 4096u
 microphone_settings_t microphone_settings;
 
 
-// Audio test data, 2 channels muxed together, buffer[0] for CH0, buffer[1] for CH1
-usb_audio_4b_sample i2s_24b_dummy_buffer[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX*CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE/1000];
-usb_audio_2b_sample i2s_16b_dummy_buffer[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX*CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE/1000];
 
 //-------------------------
 // callback functions
@@ -55,65 +59,74 @@ void usb_microphone_current_sample_rate_handler(uint32_t current_sample_rate_in)
 void usb_microphone_current_resolution_handler(uint8_t current_resolution_in);
 void usb_microphone_current_status_set_handler(uint32_t blink_interval_ms_in);
 
-void on_usb_microphone_tx_pre_load(uint8_t rhport, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting);
-void on_usb_microphone_tx_post_load(uint8_t rhport, uint16_t n_bytes_copied, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting);
 //-------------------------
 
-void led_blinking_task(void);
-void status_update_task(void);
+static bool microphone_capture_task(void);
+static void usb_audio_thread(void *arg);
+static void led_blinking_task(void *arg);
+static void button_task(void *arg);
 
-void refresh_i2s_connections()
+// Single-element mailboxes: only the latest state matters.
+static QueueHandle_t blink_queue;
+static QueueHandle_t mute_queue;
+#define AUDIO_DRAIN_MAX_BLOCKS 8u
+#define BUTTON_POLL_MS 5u
+#define BUTTON_DEBOUNCE_SAMPLES 4u
+
+// Reconfigure only on a sample-rate change; I2S always uses 32-bit slots.
+static void refresh_i2s_connections(void)
 {
-  microphone_settings.samples_in_i2s_frame_min = (microphone_settings.sample_rate)    /1000;
-  microphone_settings.samples_in_i2s_frame_max = (microphone_settings.sample_rate+999)/1000;
-
-  i2s0 = create_machine_i2s(0, I2S_MIC_SCK, I2S_MIC_WS, I2S_MIC_SD, RX, I2S_MIC_BPS, /*ringbuf_len*/SIZEOF_DMA_BUFFER_IN_BYTES, I2S_MIC_RATE_DEF);
-  
-  // update_pio_frequency(speaker_i2s0, microphone_settings.usb_sample_rate);
+    if (i2s0 && i2s0->rate == (int32_t)microphone_settings.sample_rate) return;
+    if (i2s0) {
+        // Quiesce both chained RX channels before the shared library deinitializes them.
+        pio_sm_set_enabled(i2s0->pio, i2s0->sm, false);
+        for (unsigned i = 0; i < I2S_NUM_DMA_CHANNELS; ++i) {
+            int ch = i2s0->dma_channel[i];
+            dma_irqn_set_channel_enabled(i2s0->i2s_id, ch, false);
+        }
+        for (unsigned i = 0; i < I2S_NUM_DMA_CHANNELS; ++i) {
+            int ch = i2s0->dma_channel[i];
+            dma_channel_config cfg = dma_get_channel_config(ch);
+            channel_config_set_chain_to(&cfg, ch);
+            dma_channel_set_config(ch, &cfg, false);
+        }
+        for (unsigned i = 0; i < I2S_NUM_DMA_CHANNELS; ++i) {
+            int ch = i2s0->dma_channel[i];
+            dma_channel_abort(ch);
+            dma_irqn_acknowledge_channel(i2s0->i2s_id, ch);
+        }
+    }
+    microphone_settings.samples_in_i2s_frame_min = microphone_settings.sample_rate / 1000;
+    microphone_settings.samples_in_i2s_frame_max = microphone_settings.samples_in_i2s_frame_min;
+    i2s0 = create_machine_i2s(0, I2S_MIC_SCK, I2S_MIC_WS, I2S_MIC_SD, RX, I2S_MIC_BPS,
+                              I2S_CAPTURE_RING_BYTES, microphone_settings.sample_rate);
+    if (!i2s0) panic("I2S microphone initialization failed");
+    gpio_pull_down(I2S_MIC_SD); // INMP441 releases SD after its 24 significant bits.
 }
-
-
-//---------------------------------------
-//           SSD1306
-//---------------------------------------
-ssd1306_t disp;
-void setup_ssd1306();
-void display_ssd1306_info();
-//---------------------------------------
 
 //---------------------------------------
 //           LED and button
 //---------------------------------------
 void setup_led_and_button();
-void button_mute_ISR(uint gpio, uint32_t events);
 //---------------------------------------
 
-int32_t i2s_to_usb_32b_sample_convert(int32_t sample, uint32_t volume_db);
-int16_t i2s_to_usb_16b_sample_convert(int16_t sample, uint32_t volume_db);
+
 
 /*------------- MAIN -------------*/
 int main(void)
 {
   microphone_settings.sample_rate  = I2S_MIC_RATE_DEF;
-  microphone_settings.resolution = CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX;
+  microphone_settings.resolution = CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_TX;
   microphone_settings.blink_interval_ms = BLINK_NOT_MOUNTED;
-  microphone_settings.status_updated = false;
   microphone_settings.user_mute = false;
 
   setup_led_and_button();
-  setup_ssd1306();
   
   usb_microphone_set_mute_set_handler(usb_microphone_mute_handler);
   usb_microphone_set_volume_set_handler(usb_microphone_volume_handler);
   usb_microphone_set_current_sample_rate_set_handler(usb_microphone_current_sample_rate_handler);
   usb_microphone_set_current_resolution_set_handler(usb_microphone_current_resolution_handler);
   usb_microphone_set_current_status_set_handler(usb_microphone_current_status_set_handler);
-
-  usb_microphone_set_tx_pre_load_handler(on_usb_microphone_tx_pre_load);
-  usb_microphone_set_tx_post_load_handler(on_usb_microphone_tx_post_load);
-
-  usb_microphone_init();
-  refresh_i2s_connections();
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX + 1); i++)
   {
@@ -123,40 +136,51 @@ int main(void)
   }
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX); i++) {
-    microphone_settings.volume_mul_db[0] = microphone_settings.volume_db[0]
+    microphone_settings.volume_mul_db[i] = (uint32_t)microphone_settings.volume_db[0]
       * microphone_settings.volume_db[i+1];
   }
 
-  while (1)
-  {
-    usb_microphone_task(); // tinyusb device task
+  blink_queue = xQueueCreate(1, sizeof(uint32_t));
+  mute_queue = xQueueCreate(1, sizeof(bool));
+  status_queue = xQueueCreate(1, sizeof(microphone_settings_t));
+  if (!blink_queue || !mute_queue || !status_queue) panic("Microphone queue allocation failed");
+  xQueueOverwrite(blink_queue, &microphone_settings.blink_interval_ms);
+  xQueueOverwrite(mute_queue, &microphone_settings.user_mute);
+  xQueueOverwrite(status_queue, &microphone_settings);
 
-    led_blinking_task();
+  if (xTaskCreate(usb_audio_thread, "usb_audio", 1024, NULL, 4, NULL) != pdPASS ||
+      xTaskCreate(button_task, "button", 256, NULL, 3, NULL) != pdPASS ||
+      xTaskCreate(led_blinking_task, "led", 256, NULL, 2, NULL) != pdPASS ||
+      xTaskCreate(status_thread, "status", 768, NULL, 1, NULL) != pdPASS) {
+    panic("FreeRTOS task creation failed");
+  }
+  vTaskStartScheduler();
+  panic("FreeRTOS scheduler returned");
+}
 
-    status_update_task();
+// Keep all TinyUSB calls and I2S consumption in one task. The DMA IRQs
+// continue filling the capture rings independently of the scheduler.
+static void usb_audio_thread(void *arg)
+{
+  (void)arg;
+  usb_microphone_init();
+  refresh_i2s_connections();
+  for (;;) {
+    usb_microphone_task();
+    // The audio task owns the mute state used by sample conversion.
+    if (xQueueReceive(mute_queue, &microphone_settings.user_mute, 0) == pdPASS)
+        microphone_settings.status_updated = true;
+    if (microphone_settings.status_updated) {
+        microphone_settings.status_updated = false;
+        xQueueOverwrite(status_queue, &microphone_settings);
+    }
+    for (unsigned i = 0; i < AUDIO_DRAIN_MAX_BLOCKS; ++i) {
+      if (!microphone_capture_task()) break;
+    }
+    vTaskDelay(1);
   }
 }
 
-//-------------------------
-// SSD1306 functions
-//-------------------------
-void setup_ssd1306(){
-  i2c_init(I2C_SSD1306_INST, 400000);
-  gpio_set_function(I2C_SSD1306_SDA, GPIO_FUNC_I2C);
-  gpio_set_function(I2C_SSD1306_SCL, GPIO_FUNC_I2C);
-  gpio_pull_up(I2C_SSD1306_SDA);
-  gpio_pull_up(I2C_SSD1306_SCL);
-
-  disp.external_vcc=false;
-  ssd1306_init(&disp, I2C_SSD1306_WIDTH, I2C_SSD1306_HEIGHT, I2C_SSD1306_ADDR, I2C_SSD1306_INST);
-  ssd1306_clear(&disp);
-
-  ssd1306_draw_string(&disp, 4, 0, 1, "Raspberry pi pico");
-  ssd1306_draw_string(&disp, 4, 16, 1, "USB UAC2 microphone");
-  ssd1306_show(&disp);
-}
-
-//-------------------------
 
 //---------------------------------------
 //           LED and button
@@ -164,11 +188,17 @@ void setup_ssd1306(){
 void setup_led_and_button(){
   gpio_init(LED_RED_PIN);
   gpio_set_dir(LED_RED_PIN, GPIO_OUT);
+  gpio_put(LED_RED_PIN, false);
 
   gpio_init(BTN_MUTE_PIN);
   gpio_set_dir(BTN_MUTE_PIN, GPIO_IN);
 
-  gpio_set_irq_enabled_with_callback(BTN_MUTE_PIN, GPIO_IRQ_EDGE_RISE, 1, button_mute_ISR);
+  // Default matches the previous rising-edge button configuration.
+#if BTN_MUTE_ACTIVE_HIGH
+  gpio_pull_down(BTN_MUTE_PIN);
+#else
+  gpio_pull_up(BTN_MUTE_PIN);
+#endif
 }
 //---------------------------------------
 
@@ -183,229 +213,169 @@ void usb_microphone_mute_handler(int8_t bChannelNumber, int8_t mute_in)
   microphone_settings.volume_db[bChannelNumber] = vol_to_db_convert(microphone_settings.mute[bChannelNumber], microphone_settings.volume[bChannelNumber]);
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX); i++) {
-    microphone_settings.volume_mul_db[i] = microphone_settings.volume_db[0]
+    microphone_settings.volume_mul_db[i] = (uint32_t)microphone_settings.volume_db[0]
       * microphone_settings.volume_db[i+1];
   }
-
   microphone_settings.status_updated = true;
 }
 
 void usb_microphone_volume_handler(int8_t bChannelNumber, int16_t volume_in)
 {
-  // If value in range -91 to 0, apply as is
-  if((volume_in >= -91) && (volume_in <= 0))
-    microphone_settings.volume[bChannelNumber] = volume_in;
-   else { // Need to convert the value
-     int16_t volume_tmp = volume_in >> ENC_NUM_OF_FP_BITS; // Value in range -128 to 127
-     volume_tmp = volume_tmp - 127; // Value in range -255 to 0. Need to have -91 to 0
-     volume_tmp = (volume_tmp*91)/255;
-     microphone_settings.volume[bChannelNumber] = volume_tmp;    
-  }
+  microphone_settings.volume[bChannelNumber] = volume_in / 256;
   microphone_settings.volume_db[bChannelNumber] = vol_to_db_convert(microphone_settings.mute[bChannelNumber], microphone_settings.volume[bChannelNumber]);
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX); i++) {
-    microphone_settings.volume_mul_db[i] = microphone_settings.volume_db[0]
+    microphone_settings.volume_mul_db[i] = (uint32_t)microphone_settings.volume_db[0]
       * microphone_settings.volume_db[i+1];
   }
-
   microphone_settings.status_updated = true;
 }
 
-void usb_microphone_current_sample_rate_handler(uint32_t current_sample_rate_in)
+void usb_microphone_current_sample_rate_handler(uint32_t rate)
 {
-  microphone_settings.sample_rate = current_sample_rate_in;
-  refresh_i2s_connections();
-  microphone_settings.status_updated = true;
+    microphone_settings.sample_rate = rate;
+    refresh_i2s_connections();
+    tud_audio_clear_ep_in_ff();
+    microphone_settings.status_updated = true;
 }
 
-void usb_microphone_current_resolution_handler(uint8_t current_resolution_in)
+void usb_microphone_current_resolution_handler(uint8_t resolution)
 {
-  microphone_settings.resolution = current_resolution_in;
-  refresh_i2s_connections();
-  microphone_settings.status_updated = true;
+    microphone_settings.resolution = resolution;
+    tud_audio_clear_ep_in_ff();
+    microphone_settings.status_updated = true;
 }
 
-void usb_microphone_current_status_set_handler(uint32_t blink_interval_ms_in)
+void usb_microphone_current_status_set_handler(uint32_t interval)
 {
-  microphone_settings.blink_interval_ms = blink_interval_ms_in;
-  microphone_settings.status_updated = true;
+    microphone_settings.blink_interval_ms = interval;
+    xQueueOverwrite(blink_queue, &interval);
+    microphone_settings.status_updated = true;
 }
 
-void on_usb_microphone_tx_pre_load(uint8_t rhport, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting)
+// PIO captures MSB-first into 32-bit words. INMP441 provides the upper
+// 24 bits; the lower eight are not audio. Discard them before applying gain.
+static int32_t convert_sample(int32_t raw, uint32_t gain)
 {
-  if(microphone_settings.resolution == 24){
-    uint32_t buffer_size = microphone_settings.samples_in_i2s_frame_min * CFG_TUD_AUDIO_FUNC_1_FORMAT_2_N_BYTES_PER_SAMPLE_TX * CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX;
-    tud_audio_write(i2s_24b_dummy_buffer, buffer_size);
-  } else {
-    uint32_t buffer_size = microphone_settings.samples_in_i2s_frame_min * CFG_TUD_AUDIO_FUNC_1_FORMAT_1_N_BYTES_PER_SAMPLE_TX * CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX;
-    tud_audio_write(i2s_16b_dummy_buffer, buffer_size);
+    if (microphone_settings.user_mute) return 0;
+    int32_t pcm24 = raw >> 8;
+#ifdef APPLY_VOLUME_FEATURE
+    int64_t scaled = ((int64_t)pcm24 * gain) >> 30;
+    if (scaled > 8388607) scaled = 8388607;
+    if (scaled < -8388608) scaled = -8388608;
+    return (int32_t)scaled;
+#else
+    (void)gain;
+    return pcm24;
+#endif
+}
+
+static bool microphone_capture_task(void)
+{
+    const unsigned frames = microphone_settings.samples_in_i2s_frame_min;
+    const unsigned input_bytes = frames * sizeof(capture_buffer[0]);
+    if (!i2s0 || !frames || frames > USB_MIC_SAMPLE_BUFFER_SIZE || ringbuf_available_data(&i2s0->ring_buffer) < input_bytes) return false;
+    if (machine_i2s_read_stream(i2s0, capture_buffer, input_bytes) != (int)input_bytes) return false;
+    if (!usb_microphone_streaming()) return true;
+    const unsigned bytes_per_sample = microphone_settings.resolution == 24 ? 3u : 2u;
+    const unsigned output_bytes = frames * 2u * bytes_per_sample;
+    if (tu_fifo_remaining(tud_audio_get_ep_in_ff()) < output_bytes) {
+        ++usb_capture_dropped_blocks;
+        return true;
+    }
+    unsigned pos = 0;
+    for (unsigned i = 0; i < frames; ++i) {
+        int32_t channels[2] = {capture_buffer[i].left, capture_buffer[i].right};
+        for (unsigned ch = 0; ch < 2; ++ch) {
+            int32_t sample = convert_sample(channels[ch], microphone_settings.volume_mul_db[ch]);
+            uint32_t word = (uint32_t)(bytes_per_sample == 2 ? sample >> 8 : sample);
+            usb_buffer[pos++] = (uint8_t)word;
+            usb_buffer[pos++] = (uint8_t)(word >> 8);
+            if (bytes_per_sample == 3) usb_buffer[pos++] = (uint8_t)(word >> 16);
+        }
+    }
+    if (tud_audio_write(usb_buffer, output_bytes) != output_bytes) ++usb_capture_dropped_blocks;
+    return true;
+}
+
+//--------------------------------------------------------------------+
+// USB STATUS LED TASK
+//--------------------------------------------------------------------+
+static void led_blinking_task(void *arg)
+{
+  (void)arg;
+  bool led_state = false;
+  uint32_t interval_ms = BLINK_NOT_MOUNTED;
+  for (;;) {
+    xQueuePeek(blink_queue, &interval_ms, 0);
+    board_led_write(led_state);
+    led_state = !led_state;
+    const TickType_t delay = pdMS_TO_TICKS(interval_ms);
+    vTaskDelay(delay ? delay : 1);
   }
 }
 
-#if CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX == 2
-void on_usb_microphone_tx_post_load(uint8_t rhport, uint16_t n_bytes_copied, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting)
+//--------------------------------------------------------------------+
+// BUTTON TASK - software debounce, one toggle per press
+//--------------------------------------------------------------------+
+static bool button_pressed(void)
 {
-  if(i2s0) {
-    i2s_32b_audio_sample buffer[USB_MIC_SAMPLE_BUFFER_SIZE];
+  return gpio_get(BTN_MUTE_PIN) == (BTN_MUTE_ACTIVE_HIGH != 0);
+}
 
-    // Read data from microphone
-    uint32_t buffer_size_read = microphone_settings.samples_in_i2s_frame_min * (4 * 2);
-    int num_bytes_read = machine_i2s_read_stream(i2s0, (void*)&buffer[0], buffer_size_read);
+static void button_task(void *arg)
+{
+  (void)arg;
+  bool stable = button_pressed();
+  bool candidate = stable;
+  unsigned consecutive = 0;
+  bool muted = false;
 
-    uint32_t volume_db_left = microphone_settings.volume_mul_db[0];
-    uint32_t volume_db_right = microphone_settings.volume_mul_db[1];
-    {
-      int num_of_frames_read = num_bytes_read/(4 * 2);
-      for(uint32_t i = 0; i < num_of_frames_read; i++){
-        if(microphone_settings.resolution == 24){
-          int32_t left_24b = (int32_t)buffer[i].left << FORMAT_24B_TO_24B_SHIFT_VAL; // Magic number
-          int32_t right_24b = (int32_t)buffer[i].right << FORMAT_24B_TO_24B_SHIFT_VAL; // Magic number
-          left_24b = i2s_to_usb_32b_sample_convert(left_24b, volume_db_left);
-          right_24b = i2s_to_usb_32b_sample_convert(right_24b, volume_db_right);
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
+    const bool pressed = button_pressed();
+    if (pressed != candidate) {
+      candidate = pressed;
+      consecutive = 1;
+    } else if (consecutive < BUTTON_DEBOUNCE_SAMPLES) {
+      ++consecutive;
+    }
 
-          i2s_24b_dummy_buffer[i*2] = left_24b; // TODO: check this value
-          i2s_24b_dummy_buffer[i*2+1] = right_24b; // TODO: check this value
-        }
-        else {
-          int32_t left_16b = (int32_t)buffer[i].left >> FORMAT_24B_TO_16B_SHIFT_VAL; // Magic number
-          int32_t right_16b = (int32_t)buffer[i].right >> FORMAT_24B_TO_16B_SHIFT_VAL; // Magic number
-          left_16b = i2s_to_usb_16b_sample_convert(left_16b, volume_db_left);
-          right_16b = i2s_to_usb_16b_sample_convert(right_16b, volume_db_right);
-
-          i2s_16b_dummy_buffer[i*2]   = left_16b; // TODO: check this value
-          i2s_16b_dummy_buffer[i*2+1] = right_16b; // TODO: check this value
-        }
+    if (consecutive >= BUTTON_DEBOUNCE_SAMPLES && candidate != stable) {
+      stable = candidate;
+      if (stable) {
+        muted = !muted;
+        // Publish to audio task; red LED responds immediately.
+        xQueueOverwrite(mute_queue, &muted);
+        gpio_put(LED_RED_PIN, muted);
       }
     }
   }
 }
-#else // CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX == 2
-void on_usb_microphone_tx_post_load(uint8_t rhport, uint16_t n_bytes_copied, uint8_t itf, uint8_t ep_in, uint8_t cur_alt_setting)
-{
-  if(i2s0) {
-    i2s_32b_audio_sample buffer[USB_MIC_SAMPLE_BUFFER_SIZE];
 
-    // Read data from microphone
-    uint32_t buffer_size_read = microphone_settings.samples_in_i2s_frame_min * (4 * 2);
-    int num_bytes_read = machine_i2s_read_stream(i2s0, (void*)&buffer[0], buffer_size_read);
+static void setup_ssd1306(void){
+  i2c_init(I2C_SSD1306_INST, 400000);
+  gpio_set_function(I2C_SSD1306_SDA, GPIO_FUNC_I2C);
+  gpio_set_function(I2C_SSD1306_SCL, GPIO_FUNC_I2C);
+  gpio_pull_up(I2C_SSD1306_SDA);
+  gpio_pull_up(I2C_SSD1306_SCL);
 
-    
-    uint32_t volume_db_mono = microphone_settings.volume_db[0];
-    {
-      int num_of_frames_read = num_bytes_read/(4 * 2);
-      for(uint32_t i = 0; i < num_of_frames_read; i++){
-        if(microphone_settings.resolution == 24){
-          int32_t mono_24b = (int32_t)buffer[i].left << FORMAT_24B_TO_24B_SHIFT_VAL; // Magic number
-          mono_24b = i2s_to_usb_32b_sample_convert(mono_24b, volume_db_mono);
+  disp.external_vcc=false;
+  ssd1306_init(&disp, I2C_SSD1306_WIDTH, I2C_SSD1306_HEIGHT, I2C_SSD1306_ADDR, I2C_SSD1306_INST);
+  ssd1306_clear(&disp);
 
-          i2s_24b_dummy_buffer[i] = mono_24b; // TODO: check this value
-        }
-        else {
-          int32_t mono_24b = (int32_t)buffer[i].left >> FORMAT_24B_TO_16B_SHIFT_VAL; // Magic number
-          mono_24b = i2s_to_usb_16b_sample_convert(mono_24b, volume_db_mono);
-
-          i2s_16b_dummy_buffer[i]   = mono_24b; // TODO: check this value
-        }
-      }
-    }
-  }
-}
-#endif // CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX == 2
-
-
-int32_t i2s_to_usb_32b_sample_convert(int32_t sample, uint32_t volume_db){
-  #ifdef APPLY_VOLUME_FEATURE
-    if(microphone_settings.user_mute) 
-      return 0;
-    else
-    {
-      int64_t sample_tmp = (int64_t)sample * (int64_t)volume_db;
-      sample_tmp = sample_tmp>>(15+15);
-      return (int32_t)sample_tmp;
-      //return (int32_t)sample;
-    }
-  #else //APPLY_VOLUME_FEATURE
-    if(microphone_settings.user_mute) 
-      return 0;
-    else
-    {
-      return (int32_t)sample;
-    }
-  #endif //APPLY_VOLUME_FEATURE
-}
-
-int16_t i2s_to_usb_16b_sample_convert(int16_t sample, uint32_t volume_db){
-  #ifdef APPLY_VOLUME_FEATURE
-    if(microphone_settings.user_mute) 
-      return 0;
-    else
-    {
-      int64_t sample_tmp = (int64_t)(sample) * (int64_t)volume_db;
-      sample_tmp = sample_tmp>>(15+15);
-      return (int16_t)sample_tmp;
-      //return (int16_t)sample;
-    }
-  #else //APPLY_VOLUME_FEATURE
-    if(microphone_settings.user_mute) 
-      return 0;
-    else
-    {
-      return (int16_t)(sample);
-    }
-  #endif //APPLY_VOLUME_FEATURE
+  ssd1306_draw_string(&disp, 4, 0, 1, "Raspberry pi pico");
+  ssd1306_draw_string(&disp, 4, 16, 1, "USB UAC1 microphone");
+  ssd1306_show(&disp);
 }
 
 
-//--------------------------------------------------------------------+
-// BLINKING TASK
-//--------------------------------------------------------------------+
-void led_blinking_task(void)
-{
-  static uint32_t start_ms = 0;
-  static bool led_state = false;
-
-  uint32_t cur_time_ms = board_millis();
-
-  // Blink every interval ms
-  if (cur_time_ms - start_ms < microphone_settings.blink_interval_ms) return;
-  start_ms += microphone_settings.blink_interval_ms;
-
-  board_led_write(led_state);
-  led_state = 1 - led_state;
-}
-
-//--------------------------------------------------------------------+
-// STATUS UPDATE TASK
-//--------------------------------------------------------------------+
-void status_update_task(void){
-  static uint32_t prev_status_update__ms = 0;
-
-  uint32_t cur_time_ms = board_millis();
-
-  // Update status 2 times per second
-  if (cur_time_ms - prev_status_update__ms < 500) 
-    return;
-
-  prev_status_update__ms = cur_time_ms;
-
-  gpio_put(LED_RED_PIN, microphone_settings.user_mute);
-
-  if(microphone_settings.status_updated == true){
-    microphone_settings.status_updated = false;
-    display_ssd1306_info();
-  }
-}
-
-void button_mute_ISR(uint gpio, uint32_t events){
-  microphone_settings.user_mute = !microphone_settings.user_mute;
-}
-
-void display_ssd1306_info(void) {
+static void display_ssd1306_info(const microphone_settings_t *settings) {
   char fmt_tmp_str[20] = "";
 
   ssd1306_clear(&disp);
 
-  switch (microphone_settings.blink_interval_ms) {
+  switch (settings->blink_interval_ms) {
     case BLINK_NOT_MOUNTED: {
       ssd1306_draw_string(&disp, 4, 0, 1, "Mic not mounted");
       break;
@@ -422,7 +392,7 @@ void display_ssd1306_info(void) {
       char spk_streaming_str[20] = "Mic stream: ";
       memset(fmt_tmp_str, 0x0, sizeof(fmt_tmp_str));
 
-      itoa(microphone_settings.resolution, fmt_tmp_str, 10);
+      itoa(settings->resolution, fmt_tmp_str, 10);
       strcat(spk_streaming_str, fmt_tmp_str);
       strcat(spk_streaming_str, " bit");
 
@@ -442,7 +412,7 @@ void display_ssd1306_info(void) {
 
     memset(fmt_tmp_str, 0x0, sizeof(fmt_tmp_str));
 
-    itoa((microphone_settings.sample_rate), fmt_tmp_str, 10);
+    itoa((settings->sample_rate), fmt_tmp_str, 10);
     strcat(freq_str, fmt_tmp_str);
     strcat(freq_str, " Hz");
 
@@ -459,17 +429,17 @@ void display_ssd1306_info(void) {
     char mute_r_str[20] = "Mute R:";
 
     memset(fmt_tmp_str, 0x0, sizeof(fmt_tmp_str));
-    itoa((microphone_settings.volume[0]),
+    itoa((settings->volume[0]),
         fmt_tmp_str, 10);
     strcat(vol_m_str, fmt_tmp_str);
 
     memset(fmt_tmp_str, 0x0, sizeof(fmt_tmp_str));
-    itoa((microphone_settings.volume[1]),
+    itoa((settings->volume[1]),
         fmt_tmp_str, 10);
     strcat(vol_l_str, fmt_tmp_str);
 
     memset(fmt_tmp_str, 0x0, sizeof(fmt_tmp_str));
-    itoa((microphone_settings.volume[2]),
+    itoa((settings->volume[2]),
         fmt_tmp_str, 10);
     strcat(vol_r_str, fmt_tmp_str);
 
@@ -477,9 +447,9 @@ void display_ssd1306_info(void) {
     ssd1306_draw_string(&disp, 4, 32, 1, vol_l_str);
     ssd1306_draw_string(&disp, 4, 40, 1, vol_r_str);
 
-    strcat(mute_m_str, (microphone_settings.mute[0] ? "T" : "F"));
-    strcat(mute_l_str, (microphone_settings.mute[1] ? "T" : "F"));
-    strcat(mute_r_str, (microphone_settings.mute[2] ? "T" : "F"));
+    strcat(mute_m_str, (settings->mute[0] ? "T" : "F"));
+    strcat(mute_l_str, (settings->mute[1] ? "T" : "F"));
+    strcat(mute_r_str, (settings->mute[2] ? "T" : "F"));
 
     ssd1306_draw_string(&disp, 68, 24, 1, mute_m_str);
     ssd1306_draw_string(&disp, 68, 32, 1, mute_l_str);
@@ -488,3 +458,14 @@ void display_ssd1306_info(void) {
   ssd1306_show(&disp);
 }
 
+
+static void status_thread(void *arg)
+{
+    (void)arg;
+    setup_ssd1306();
+    microphone_settings_t snapshot;
+    for (;;) {
+        if (xQueueReceive(status_queue, &snapshot, portMAX_DELAY) == pdPASS)
+            display_ssd1306_info(&snapshot);
+    }
+}

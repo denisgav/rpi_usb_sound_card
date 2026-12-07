@@ -9,12 +9,10 @@
 
 // Comment this define to disable volume control
 #define APPLY_VOLUME_FEATURE
-#define FORMAT_24B_TO_24B_SHIFT_VAL 4u
-#define FORMAT_24B_TO_16B_SHIFT_VAL 12u
 
 typedef int32_t usb_audio_4b_sample;
 typedef int16_t usb_audio_2b_sample;
 
-#define USB_MIC_SAMPLE_BUFFER_SIZE  (I2S_MIC_RATE_DEF/1000) // MAX sample rate divided by 1000. Size of 1 ms sample
+#define USB_MIC_SAMPLE_BUFFER_SIZE  (CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE/1000) // MAX sample rate divided by 1000. Size of 1 ms sample
 
 #endif //MAIN__H
