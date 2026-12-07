@@ -288,10 +288,12 @@ static bool microphone_capture_task(void)
         int32_t channels[2] = {capture_buffer[i].left, capture_buffer[i].right};
         for (unsigned ch = 0; ch < 2; ++ch) {
             int32_t sample = convert_sample(channels[ch], microphone_settings.volume_mul_db[ch]);
+            sample = sample << FORMAT_24B_TO_24B_SHIFT_VAL;
             uint32_t word = (uint32_t)(bytes_per_sample == 2 ? sample >> 8 : sample);
             usb_buffer[pos++] = (uint8_t)word;
             usb_buffer[pos++] = (uint8_t)(word >> 8);
-            if (bytes_per_sample == 3) usb_buffer[pos++] = (uint8_t)(word >> 16);
+            if (bytes_per_sample == 3) 
+              usb_buffer[pos++] = (uint8_t)(word >> 16);
         }
     }
     if (tud_audio_write(usb_buffer, output_bytes) != output_bytes) ++usb_capture_dropped_blocks;
