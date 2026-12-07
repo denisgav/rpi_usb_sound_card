@@ -10,18 +10,14 @@
 #include "tusb.h"
 //#include "usb_descriptors.h"
 
-/* Blink pattern
- * - 25 ms   : streaming data
- * - 250 ms  : device not mounted
- * - 1000 ms : device mounted
- * - 2500 ms : device is suspended
- */
+/* USB status LED: off when unmounted/suspended, 1 s full cycle when idle,
+ * continuously on while streaming. Values are state identifiers, not delays. */
 enum
 {
-  BLINK_STREAMING = 25,
-  BLINK_NOT_MOUNTED = 250,
-  BLINK_MOUNTED = 1000,
-  BLINK_SUSPENDED = 2500,
+  BLINK_STREAMING = 1,
+  BLINK_NOT_MOUNTED = 0,
+  BLINK_MOUNTED = 2,
+  BLINK_SUSPENDED = 3,
 };
 
 #define AUDIO_SAMPLE_RATE   CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE
@@ -29,6 +25,11 @@ enum
 void usb_microphone_init();
 void usb_microphone_task();
 bool usb_microphone_streaming(void);
+// Call from the USB audio task only. Set all advertised mute controls and
+// notify the host through the UAC1 AudioControl status endpoint.
+void usb_microphone_set_mute(bool muted);
+void usb_microphone_toggle_mute(void);
+bool usb_microphone_is_muted(void); // true if any advertised mute is active
 
 // Callback functions:
 typedef void (*usb_microphone_mute_set_cb_t)(int8_t bChannelNumber, int8_t mute);

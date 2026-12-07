@@ -36,6 +36,9 @@
 #define UAC1_ENTITY_MIC_INPUT_TERMINAL  0x01
 #define UAC1_ENTITY_MIC_FEATURE_UNIT    0x02
 #define UAC1_ENTITY_MIC_OUTPUT_TERMINAL 0x03
+// Separate AudioControl interrupt IN endpoint (RP2040); not audio data.
+#define MIC_UAC1_STATUS_EP 0x82
+#define MIC_UAC1_STATUS_DESC_LEN 7
 // Feature Unit exposes mute and volume for master and each logical channel.
 #define MIC_UAC1_CONTROLS (AUDIO10_FU_CONTROL_BM_MUTE | AUDIO10_FU_CONTROL_BM_VOLUME)
 // Class-specific AC body length, excluding the AC header itself.
@@ -43,7 +46,7 @@
 // Each active alternate has one IN endpoint and four discrete sample rates.
 #define MIC_UAC1_SAMPLE_RATES 16000, 24000, 32000, 48000
 #define MIC_UAC1_ACTIVE_AS_LEN (TUD_AUDIO10_DESC_STD_AS_LEN + TUD_AUDIO10_DESC_CS_AS_INT_LEN + TUD_AUDIO10_DESC_TYPE_I_FORMAT_LEN(4) + TUD_AUDIO10_DESC_STD_AS_ISO_EP_LEN + TUD_AUDIO10_DESC_CS_AS_ISO_EP_LEN)
-#define TUD_AUDIO_MIC_2_CH_2_FORMAT_DESC_LEN (TUD_AUDIO10_DESC_STD_AC_LEN + TUD_AUDIO10_DESC_CS_AC_LEN(1) + MIC_UAC1_AC_BODY_LEN + TUD_AUDIO10_DESC_STD_AS_LEN + 2 * MIC_UAC1_ACTIVE_AS_LEN)
+#define TUD_AUDIO_MIC_2_CH_2_FORMAT_DESC_LEN (MIC_UAC1_STATUS_DESC_LEN + TUD_AUDIO10_DESC_STD_AC_LEN + TUD_AUDIO10_DESC_CS_AC_LEN(1) + MIC_UAC1_AC_BODY_LEN + TUD_AUDIO10_DESC_STD_AS_LEN + 2 * MIC_UAC1_ACTIVE_AS_LEN)
 
 // Asynchronous stereo IN; the I2S capture clock determines the sample rate.
 // No IAD, Clock Source Entity or feedback endpoint is needed for UAC1 IN.
@@ -51,7 +54,7 @@
 // _stridx: AudioControl string index; _epin: USB IN endpoint address.
 #define TUD_AUDIO_MIC_2_CH_2_FORMAT_DESCRIPTOR(_stridx, _epin) \
     /* Standard AC Interface Descriptor (4.3.1) */ \
-    TUD_AUDIO10_DESC_STD_AC(/*_itfnum*/ ITF_NUM_AUDIO_CONTROL, /*_nEPs*/ 0, /*_stridx*/ _stridx), \
+    TUD_AUDIO10_DESC_STD_AC(/*_itfnum*/ ITF_NUM_AUDIO_CONTROL, /*_nEPs*/ 1, /*_stridx*/ _stridx), \
     /* Class-Specific AC Interface Header Descriptor (4.3.2) */ \
     TUD_AUDIO10_DESC_CS_AC(/*_bcdADC*/ 0x0100, /*_totallen*/ MIC_UAC1_AC_BODY_LEN, /*_itf*/ ITF_NUM_AUDIO_STREAMING_MIC), \
     /* Input Terminal Descriptor (4.3.2.1) - physical INMP441 microphones */ \
@@ -61,6 +64,8 @@
     TUD_AUDIO10_DESC_FEATURE_UNIT(/*_unitid*/ UAC1_ENTITY_MIC_FEATURE_UNIT, /*_srcid*/ UAC1_ENTITY_MIC_INPUT_TERMINAL, /*_stridx*/ 0, /*_ctrlmaster*/ MIC_UAC1_CONTROLS, /*_ctrlch1*/ MIC_UAC1_CONTROLS, /*_ctrlch2*/ MIC_UAC1_CONTROLS), \
     /* Output Terminal Descriptor (4.3.2.2) - USB streaming to host */ \
     TUD_AUDIO10_DESC_OUTPUT_TERM(/*_termid*/ UAC1_ENTITY_MIC_OUTPUT_TERMINAL, /*_termtype*/ AUDIO_TERM_TYPE_USB_STREAMING, /*_assocTerm*/ 0, /*_srcid*/ UAC1_ENTITY_MIC_FEATURE_UNIT, /*_stridx*/ 0), \
+    /* Standard AC interrupt endpoint: 2-byte UAC1 status word, poll every 8 ms. */ \
+    MIC_UAC1_STATUS_DESC_LEN, TUSB_DESC_ENDPOINT, MIC_UAC1_STATUS_EP, TUSB_XFER_INTERRUPT, 2, 0, 8, \
     /* Standard AS Interface Descriptor (4.5.1) - Alternate 0, zero bandwidth */ \
     TUD_AUDIO10_DESC_STD_AS_INT(/*_itfnum*/ ITF_NUM_AUDIO_STREAMING_MIC, /*_altset*/ 0, /*_nEPs*/ 0, /*_stridx*/ 0), \
     /* Standard AS Interface Descriptor (4.5.1) - Alternate 1, active capture (one IN endpoint) */ \

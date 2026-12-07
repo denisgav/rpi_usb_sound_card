@@ -96,6 +96,8 @@ void usb_speaker_task()
 //--------------------------------------------------------------------+
 
 // Invoked when device is mounted
+static bool speaker_streaming;
+
 void tud_mount_cb(void)
 {
   if(usb_speaker_current_status_set_handler){
@@ -106,6 +108,7 @@ void tud_mount_cb(void)
 // Invoked when device is unmounted
 void tud_umount_cb(void)
 {
+  speaker_streaming = false;
   if(usb_speaker_current_status_set_handler){
     usb_speaker_current_status_set_handler(BLINK_NOT_MOUNTED);
   }
@@ -126,7 +129,7 @@ void tud_suspend_cb(bool remote_wakeup_en)
 void tud_resume_cb(void)
 {
   if(usb_speaker_current_status_set_handler){
-    usb_speaker_current_status_set_handler(tud_mounted() ? BLINK_MOUNTED : BLINK_NOT_MOUNTED);
+    usb_speaker_current_status_set_handler(tud_mounted() ? (speaker_streaming ? BLINK_STREAMING : BLINK_MOUNTED) : BLINK_NOT_MOUNTED);
   }
 }
 
@@ -327,10 +330,11 @@ bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const * p_reque
   uint8_t const alt = tu_u16_low(tu_le16toh(p_request->wValue));
 
   TU_LOG2("Set interface %d alt %d\r\n", itf, alt);
-  if (ITF_NUM_AUDIO_STREAMING_SPK == itf && alt != 0)
+  if (ITF_NUM_AUDIO_STREAMING_SPK == itf && alt <= CFG_TUD_AUDIO_FUNC_1_N_FORMATS)
   {
+    speaker_streaming = alt != 0;
     if(usb_speaker_current_status_set_handler){
-      usb_speaker_current_status_set_handler(BLINK_STREAMING);
+      usb_speaker_current_status_set_handler(speaker_streaming ? BLINK_STREAMING : BLINK_MOUNTED);
     }
   }
 
@@ -405,7 +409,8 @@ bool tud_audio_set_itf_close_ep_cb(uint8_t rhport, tusb_control_request_t const 
   uint8_t const alt = tu_u16_low(p_request->wValue);
 
   if (ITF_NUM_AUDIO_STREAMING_SPK == itf && alt == 0) {
-    usb_speaker_current_status_set_handler(BLINK_MOUNTED);
+    speaker_streaming = false;
+    if (usb_speaker_current_status_set_handler) usb_speaker_current_status_set_handler(BLINK_MOUNTED);
   }
 
   return true;

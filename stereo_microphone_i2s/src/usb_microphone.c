@@ -10,6 +10,7 @@ static uint32_t current_sample_rate = I2S_MIC_RATE_DEF;
 //----------------------------------------
 
 static bool streaming;
+static bool mute_notification_pending;
 // Audio controls
 // Current states
 bool mute[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX + 1];                  // +1 for master channel 0
@@ -31,6 +32,7 @@ void usb_microphone_init()
 
   // Init values
   streaming = false;
+  mute_notification_pending = false;
 
   for(int ch_idx=0; ch_idx<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX + 1); ch_idx++)
   {
@@ -66,9 +68,45 @@ void usb_microphone_set_current_status_set_handler(usb_microphone_current_status
 
 
 
+bool usb_microphone_is_muted(void)
+{
+  for (unsigned ch = 0; ch <= CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX; ++ch)
+    if (mute[ch]) return true;
+  return false;
+}
+
+void usb_microphone_set_mute(bool muted)
+{
+  // Keep master and channel switches coherent even if the host exposes
+  // only the per-channel capture switches in its mixer.
+  bool changed = false;
+  for (unsigned ch = 0; ch <= CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX; ++ch) {
+    if (mute[ch] == muted) continue;
+    mute[ch] = muted;
+    changed = true;
+    if (usb_microphone_mute_set_handler)
+      usb_microphone_mute_set_handler((int8_t)ch, muted);
+  }
+  if (changed) mute_notification_pending = true;
+}
+
+void usb_microphone_toggle_mute(void)
+{
+  usb_microphone_set_mute(!usb_microphone_is_muted());
+}
+
 void usb_microphone_task()
 {
 	tud_task_ext(0, false); // tinyusb device task
+    // UAC1 status word: interrupt pending, AudioControl origin, Feature Unit ID.
+    // Retry if the previous interrupt transfer is still busy. No notification
+    // is echoed for host SET_CUR requests.
+    if (mute_notification_pending && tud_mounted() && !tud_suspended()) {
+      const audio_interrupt_data_t event = {
+        .v1 = { .bStatusType = 0x80, .bOriginator = UAC1_ENTITY_MIC_FEATURE_UNIT }
+      };
+      if (tud_audio_int_write(&event)) mute_notification_pending = false;
+    }
 }
 
 //----------------------------------------
@@ -85,6 +123,7 @@ void usb_microphone_task()
 // Invoked when device is mounted
 void tud_mount_cb(void)
 {
+  if (usb_microphone_is_muted()) mute_notification_pending = true;
   if(usb_microphone_current_status_set_handler){
     usb_microphone_current_status_set_handler(BLINK_MOUNTED);
   }

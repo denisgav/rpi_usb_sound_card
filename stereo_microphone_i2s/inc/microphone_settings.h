@@ -23,7 +23,6 @@ typedef struct _microphone_settings_t {
   uint16_t samples_in_i2s_frame_min;
   uint16_t samples_in_i2s_frame_max;
 
-  bool user_mute;
   bool status_updated;
 } microphone_settings_t;
 

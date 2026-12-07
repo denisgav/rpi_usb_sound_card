@@ -10,18 +10,14 @@
 #include "tusb.h"
 #include "usb_descriptors.h"
 
-/* Blink pattern
- * - 25 ms   : streaming data
- * - 250 ms  : device not mounted
- * - 1000 ms : device mounted
- * - 2500 ms : device is suspended
- */
+/* USB status LED: off when unmounted/suspended, 1 s full cycle when idle,
+ * continuously on while streaming. Values are state identifiers, not delays. */
 enum
 {
-  BLINK_STREAMING = 25,
-  BLINK_NOT_MOUNTED = 250,
-  BLINK_MOUNTED = 1000,
-  BLINK_SUSPENDED = 2500,
+  BLINK_STREAMING = 1,
+  BLINK_NOT_MOUNTED = 0,
+  BLINK_MOUNTED = 2,
+  BLINK_SUSPENDED = 3,
 };
 
 void usb_speaker_init();

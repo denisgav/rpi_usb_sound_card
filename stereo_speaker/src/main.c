@@ -33,6 +33,8 @@
 #include <pico/stdlib.h>
 #include "FreeRTOS.h"
 #include "task.h"
+#include "queue.h"
+static QueueHandle_t blink_queue;
 
 #include "usb_speaker.h"
 
@@ -125,6 +127,8 @@ int main(void)
       * (uint32_t)speaker_settings.volume_db[i+1];
   }
 
+  blink_queue = xQueueCreate(1, sizeof(uint32_t));
+  if (!blink_queue) panic("LED queue allocation failed");
   // Create tasks before starting the scheduler. USB initialization runs in
   // its owner task, after the scheduler is active (USB IRQ uses RTOS APIs).
   if (xTaskCreate(usb_audio_thread, "usb_audio", 1024, NULL, 3, NULL) != pdPASS ||
@@ -153,13 +157,18 @@ static void usb_audio_thread(void *arg)
 static void led_thread(void *arg)
 {
   (void)arg;
-  bool led_state = false;
+  uint32_t state = BLINK_NOT_MOUNTED;
+  bool phase = true;
   for (;;) {
-    board_led_write(led_state);
-    led_state = !led_state;
-    // Naturally aligned volatile 32-bit interval; one writer, one reader.
-    TickType_t delay = pdMS_TO_TICKS(speaker_settings.blink_interval_ms);
-    vTaskDelay(delay ? delay : 1);
+    board_led_write(state == BLINK_STREAMING || (state == BLINK_MOUNTED && phase));
+    uint32_t next;
+    // Wake immediately on a USB state change; only idle state blinks.
+    TickType_t timeout = state == BLINK_MOUNTED ? pdMS_TO_TICKS(500) : portMAX_DELAY;
+    if (xQueueReceive(blink_queue, &next, timeout) == pdPASS) {
+      if (next != state) { state = next; phase = true; }
+    } else {
+      phase = !phase;
+    }
   }
 }
 
@@ -257,6 +266,7 @@ void usb_speaker_current_resolution_handler(uint8_t current_resolution_in)
 void usb_speaker_current_status_set_handler(uint32_t blink_interval_ms_in)
 {
   speaker_settings.blink_interval_ms = blink_interval_ms_in;
+  xQueueOverwrite(blink_queue, &blink_interval_ms_in);
   speaker_settings.status_updated = true;
 }
 

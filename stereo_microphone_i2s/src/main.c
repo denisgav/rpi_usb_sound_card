@@ -68,7 +68,7 @@ static void button_task(void *arg);
 
 // Single-element mailboxes: only the latest state matters.
 static QueueHandle_t blink_queue;
-static QueueHandle_t mute_queue;
+static TaskHandle_t audio_task_handle;
 #define AUDIO_DRAIN_MAX_BLOCKS 8u
 #define BUTTON_POLL_MS 5u
 #define BUTTON_DEBOUNCE_SAMPLES 4u
@@ -118,7 +118,6 @@ int main(void)
   microphone_settings.sample_rate  = I2S_MIC_RATE_DEF;
   microphone_settings.resolution = CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_TX;
   microphone_settings.blink_interval_ms = BLINK_NOT_MOUNTED;
-  microphone_settings.user_mute = false;
 
   setup_led_and_button();
   
@@ -141,14 +140,12 @@ int main(void)
   }
 
   blink_queue = xQueueCreate(1, sizeof(uint32_t));
-  mute_queue = xQueueCreate(1, sizeof(bool));
   status_queue = xQueueCreate(1, sizeof(microphone_settings_t));
-  if (!blink_queue || !mute_queue || !status_queue) panic("Microphone queue allocation failed");
+  if (!blink_queue || !status_queue) panic("Microphone queue allocation failed");
   xQueueOverwrite(blink_queue, &microphone_settings.blink_interval_ms);
-  xQueueOverwrite(mute_queue, &microphone_settings.user_mute);
   xQueueOverwrite(status_queue, &microphone_settings);
 
-  if (xTaskCreate(usb_audio_thread, "usb_audio", 1024, NULL, 4, NULL) != pdPASS ||
+  if (xTaskCreate(usb_audio_thread, "usb_audio", 1024, NULL, 4, &audio_task_handle) != pdPASS ||
       xTaskCreate(button_task, "button", 256, NULL, 3, NULL) != pdPASS ||
       xTaskCreate(led_blinking_task, "led", 256, NULL, 2, NULL) != pdPASS ||
       xTaskCreate(status_thread, "status", 768, NULL, 1, NULL) != pdPASS) {
@@ -167,9 +164,9 @@ static void usb_audio_thread(void *arg)
   refresh_i2s_connections();
   for (;;) {
     usb_microphone_task();
-    // The audio task owns the mute state used by sample conversion.
-    if (xQueueReceive(mute_queue, &microphone_settings.user_mute, 0) == pdPASS)
-        microphone_settings.status_updated = true;
+    // Count button presses, not stale mute values; the USB task owns the state.
+    if (ulTaskNotifyTake(pdTRUE, 0) & 1u)
+        usb_microphone_toggle_mute();
     if (microphone_settings.status_updated) {
         microphone_settings.status_updated = false;
         xQueueOverwrite(status_queue, &microphone_settings);
@@ -210,6 +207,8 @@ void setup_led_and_button(){
 void usb_microphone_mute_handler(int8_t bChannelNumber, int8_t mute_in)
 {
   microphone_settings.mute[bChannelNumber] = mute_in;
+  // Red LED indicates master or any individual channel mute.
+  gpio_put(LED_RED_PIN, usb_microphone_is_muted());
   microphone_settings.volume_db[bChannelNumber] = vol_to_db_convert(microphone_settings.mute[bChannelNumber], microphone_settings.volume[bChannelNumber]);
 
   for(int i=0; i<(CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX); i++) {
@@ -257,7 +256,6 @@ void usb_microphone_current_status_set_handler(uint32_t interval)
 // 24 bits; the lower eight are not audio. Discard them before applying gain.
 static int32_t convert_sample(int32_t raw, uint32_t gain)
 {
-    if (microphone_settings.user_mute) return 0;
     int32_t pcm24 = raw >> 8;
 #ifdef APPLY_VOLUME_FEATURE
     int64_t scaled = ((int64_t)pcm24 * gain) >> 30;
@@ -287,7 +285,8 @@ static bool microphone_capture_task(void)
     for (unsigned i = 0; i < frames; ++i) {
         int32_t channels[2] = {capture_buffer[i].left, capture_buffer[i].right};
         for (unsigned ch = 0; ch < 2; ++ch) {
-            int32_t sample = convert_sample(channels[ch], microphone_settings.volume_mul_db[ch]);
+            int32_t sample = (microphone_settings.mute[0] || microphone_settings.mute[ch + 1])
+                ? 0 : convert_sample(channels[ch], microphone_settings.volume_mul_db[ch]);
             sample = sample << FORMAT_24B_TO_24B_SHIFT_VAL;
             uint32_t word = (uint32_t)(bytes_per_sample == 2 ? sample >> 8 : sample);
             usb_buffer[pos++] = (uint8_t)word;
@@ -306,14 +305,18 @@ static bool microphone_capture_task(void)
 static void led_blinking_task(void *arg)
 {
   (void)arg;
-  bool led_state = false;
-  uint32_t interval_ms = BLINK_NOT_MOUNTED;
+  uint32_t state = BLINK_NOT_MOUNTED;
+  bool phase = true;
   for (;;) {
-    xQueuePeek(blink_queue, &interval_ms, 0);
-    board_led_write(led_state);
-    led_state = !led_state;
-    const TickType_t delay = pdMS_TO_TICKS(interval_ms);
-    vTaskDelay(delay ? delay : 1);
+    board_led_write(state == BLINK_STREAMING || (state == BLINK_MOUNTED && phase));
+    uint32_t next;
+    // Wake immediately on a USB state change; only idle state blinks.
+    TickType_t timeout = state == BLINK_MOUNTED ? pdMS_TO_TICKS(500) : portMAX_DELAY;
+    if (xQueueReceive(blink_queue, &next, timeout) == pdPASS) {
+      if (next != state) { state = next; phase = true; }
+    } else {
+      phase = !phase;
+    }
   }
 }
 
@@ -331,7 +334,6 @@ static void button_task(void *arg)
   bool stable = button_pressed();
   bool candidate = stable;
   unsigned consecutive = 0;
-  bool muted = false;
 
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
@@ -346,10 +348,7 @@ static void button_task(void *arg)
     if (consecutive >= BUTTON_DEBOUNCE_SAMPLES && candidate != stable) {
       stable = candidate;
       if (stable) {
-        muted = !muted;
-        // Publish to audio task; red LED responds immediately.
-        xQueueOverwrite(mute_queue, &muted);
-        gpio_put(LED_RED_PIN, muted);
+        xTaskNotifyGive(audio_task_handle);
       }
     }
   }
